@@ -182,8 +182,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // BCART_mcmc
-List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool binary, long nburn, long npost, bool verbose, bool CDP_residual, Nullable<long> seed, long ntrees, double pi_CDP, double k);
-RcppExport SEXP _SBMTrees_BCART_mcmc(SEXP XSEXP, SEXP YSEXP, SEXP obs_indSEXP, SEXP binarySEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP seedSEXP, SEXP ntreesSEXP, SEXP pi_CDPSEXP, SEXP kSEXP) {
+List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool binary, long nburn, long npost, bool verbose, bool CDP_residual, Nullable<long> seed, long ntrees, double pi_CDP, double k, Nullable<List> cdp_control);
+RcppExport SEXP _SBMTrees_BCART_mcmc(SEXP XSEXP, SEXP YSEXP, SEXP obs_indSEXP, SEXP binarySEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP seedSEXP, SEXP ntreesSEXP, SEXP pi_CDPSEXP, SEXP kSEXP, SEXP cdp_controlSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -199,13 +199,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< long >::type ntrees(ntreesSEXP);
     Rcpp::traits::input_parameter< double >::type pi_CDP(pi_CDPSEXP);
     Rcpp::traits::input_parameter< double >::type k(kSEXP);
-    rcpp_result_gen = Rcpp::wrap(BCART_mcmc(X, Y, obs_ind, binary, nburn, npost, verbose, CDP_residual, seed, ntrees, pi_CDP, k));
+    Rcpp::traits::input_parameter< Nullable<List> >::type cdp_control(cdp_controlSEXP);
+    rcpp_result_gen = Rcpp::wrap(BCART_mcmc(X, Y, obs_ind, binary, nburn, npost, verbose, CDP_residual, seed, ntrees, pi_CDP, k, cdp_control));
     return rcpp_result_gen;
 END_RCPP
 }
 // sequential_imputation_cpp
-List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees, bool binary_outcome, int nburn, int npost, int skip, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol, int ncores, int ntrees, double k, double pi_CDP, double correct_prob);
-RcppExport SEXP _SBMTrees_sequential_imputation_cpp(SEXP XSEXP, SEXP YSEXP, SEXP typeSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP RSEXP, SEXP outcome_BMTreesSEXP, SEXP binary_outcomeSEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP skipSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP, SEXP ncoresSEXP, SEXP ntreesSEXP, SEXP kSEXP, SEXP pi_CDPSEXP, SEXP correct_probSEXP) {
+List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees, bool binary_outcome, int nburn, int npost, int skip, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol, int ncores, int ntrees, double k, double pi_CDP, double correct_prob, Nullable<List> cdp_control);
+RcppExport SEXP _SBMTrees_sequential_imputation_cpp(SEXP XSEXP, SEXP YSEXP, SEXP typeSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP RSEXP, SEXP outcome_BMTreesSEXP, SEXP binary_outcomeSEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP skipSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP, SEXP ncoresSEXP, SEXP ntreesSEXP, SEXP kSEXP, SEXP pi_CDPSEXP, SEXP correct_probSEXP, SEXP cdp_controlSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -230,13 +231,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type k(kSEXP);
     Rcpp::traits::input_parameter< double >::type pi_CDP(pi_CDPSEXP);
     Rcpp::traits::input_parameter< double >::type correct_prob(correct_probSEXP);
-    rcpp_result_gen = Rcpp::wrap(sequential_imputation_cpp(X, Y, type, Z, subject_id, R, outcome_BMTrees, binary_outcome, nburn, npost, skip, verbose, CDP_residual, CDP_re, seed, tol, ncores, ntrees, k, pi_CDP, correct_prob));
+    Rcpp::traits::input_parameter< Nullable<List> >::type cdp_control(cdp_controlSEXP);
+    rcpp_result_gen = Rcpp::wrap(sequential_imputation_cpp(X, Y, type, Z, subject_id, R, outcome_BMTrees, binary_outcome, nburn, npost, skip, verbose, CDP_residual, CDP_re, seed, tol, ncores, ntrees, k, pi_CDP, correct_prob, cdp_control));
     return rcpp_result_gen;
 END_RCPP
 }
 // BMTrees_mcmc
-List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary, long nburn, long npost, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol, long ntrees, double pi_CDP, double k);
-RcppExport SEXP _SBMTrees_BMTrees_mcmc(SEXP XSEXP, SEXP YSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP obs_indSEXP, SEXP binarySEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP, SEXP ntreesSEXP, SEXP pi_CDPSEXP, SEXP kSEXP) {
+List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary, long nburn, long npost, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol, long ntrees, double pi_CDP, double k, Nullable<List> cdp_control);
+RcppExport SEXP _SBMTrees_BMTrees_mcmc(SEXP XSEXP, SEXP YSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP obs_indSEXP, SEXP binarySEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP, SEXP ntreesSEXP, SEXP pi_CDPSEXP, SEXP kSEXP, SEXP cdp_controlSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -256,13 +258,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< long >::type ntrees(ntreesSEXP);
     Rcpp::traits::input_parameter< double >::type pi_CDP(pi_CDPSEXP);
     Rcpp::traits::input_parameter< double >::type k(kSEXP);
-    rcpp_result_gen = Rcpp::wrap(BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, CDP_residual, CDP_re, seed, tol, ntrees, pi_CDP, k));
+    Rcpp::traits::input_parameter< Nullable<List> >::type cdp_control(cdp_controlSEXP);
+    rcpp_result_gen = Rcpp::wrap(BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, CDP_residual, CDP_re, seed, tol, ntrees, pi_CDP, k, cdp_control));
     return rcpp_result_gen;
 END_RCPP
 }
 // BMLMM_mcmc
-List BMLMM_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary, long nburn, long npost, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol);
-RcppExport SEXP _SBMTrees_BMLMM_mcmc(SEXP XSEXP, SEXP YSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP obs_indSEXP, SEXP binarySEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP) {
+List BMLMM_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary, long nburn, long npost, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol, Nullable<List> cdp_control);
+RcppExport SEXP _SBMTrees_BMLMM_mcmc(SEXP XSEXP, SEXP YSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP obs_indSEXP, SEXP binarySEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP, SEXP cdp_controlSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -279,7 +282,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type CDP_re(CDP_reSEXP);
     Rcpp::traits::input_parameter< Nullable<long> >::type seed(seedSEXP);
     Rcpp::traits::input_parameter< double >::type tol(tolSEXP);
-    rcpp_result_gen = Rcpp::wrap(BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, CDP_residual, CDP_re, seed, tol));
+    Rcpp::traits::input_parameter< Nullable<List> >::type cdp_control(cdp_controlSEXP);
+    rcpp_result_gen = Rcpp::wrap(BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, CDP_residual, CDP_re, seed, tol, cdp_control));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -842,10 +846,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"_SBMTrees_test_dp_assign_prob_mv", (DL_FUNC) &_SBMTrees_test_dp_assign_prob_mv, 4},
     {"_SBMTrees_DP_sampler", (DL_FUNC) &_SBMTrees_DP_sampler, 2},
     {"_SBMTrees_bart_train", (DL_FUNC) &_SBMTrees_bart_train, 5},
-    {"_SBMTrees_BCART_mcmc", (DL_FUNC) &_SBMTrees_BCART_mcmc, 12},
-    {"_SBMTrees_sequential_imputation_cpp", (DL_FUNC) &_SBMTrees_sequential_imputation_cpp, 21},
-    {"_SBMTrees_BMTrees_mcmc", (DL_FUNC) &_SBMTrees_BMTrees_mcmc, 16},
-    {"_SBMTrees_BMLMM_mcmc", (DL_FUNC) &_SBMTrees_BMLMM_mcmc, 13},
+    {"_SBMTrees_BCART_mcmc", (DL_FUNC) &_SBMTrees_BCART_mcmc, 13},
+    {"_SBMTrees_sequential_imputation_cpp", (DL_FUNC) &_SBMTrees_sequential_imputation_cpp, 22},
+    {"_SBMTrees_BMTrees_mcmc", (DL_FUNC) &_SBMTrees_BMTrees_mcmc, 17},
+    {"_SBMTrees_BMLMM_mcmc", (DL_FUNC) &_SBMTrees_BMLMM_mcmc, 14},
     {"_SBMTrees_test_updateB_moments", (DL_FUNC) &_SBMTrees_test_updateB_moments, 6},
     {"_SBMTrees_update_Covariance", (DL_FUNC) &_SBMTrees_update_Covariance, 5},
     {"_SBMTrees_max_d", (DL_FUNC) &_SBMTrees_max_d, 2},

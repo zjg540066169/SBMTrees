@@ -22,7 +22,8 @@ BMTrees_prediction(
   tol = 1e-20,
   ntrees = 200,
   pi_DP = 0.9,
-  k = 2
+  k = 2,
+  cdp_control = NULL
 )
 }
 \arguments{
@@ -65,6 +66,8 @@ Default: \code{TRUE}.}
 \item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
 
 \item{k}{A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values. Default: \code{2.0}.}
+
+\item{cdp_control}{Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.}
 }
 \value{
 A list containing posterior samples and predictions:

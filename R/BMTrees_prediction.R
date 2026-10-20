@@ -25,6 +25,7 @@
 #' @param tol A numeric tolerance value to prevent numerical overflow and underflow in the model. Default: \code{1e-20}.
 #' @param ntrees An integer specifying the number of trees in BART. Default: \code{200}.
 #' @param pi_DP A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.
+#' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
 #' @param k A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values. Default: \code{2.0}.
 #'
 #' @return A list containing posterior samples and predictions:
@@ -77,7 +78,7 @@
 #' @export
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
-BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, ntrees = 200, pi_DP = 0.9, k = 2.0){
+BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, ntrees = 200, pi_DP = 0.9, k = 2.0, cdp_control = NULL){
   if(!is.null(seed))
     set.seed(seed)
   n_train = dim(X_train)[1]
@@ -106,15 +107,15 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
   subject_id = c(subject_id_train, subject_id_test)
   obs_ind = c(rep(TRUE, n_train), rep(FALSE, n_test))
   if(model == "BMTrees")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, ntrees, pi_DP, k = k)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
   else if(model == "BMTrees_R")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE, seed, tol, ntrees, pi_DP, k = k)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
   else if(model == "BMTrees_RE")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE, seed, tol, ntrees, pi_DP, k = k)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
   else if(model == "mixedBART")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, seed, tol, ntrees, pi_DP, k = k)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
   else
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, ntrees, pi_DP, k = k)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
   #return(model)
   # name the random-effect columns: subjects in order of first appearance in the training data (the row order of B in C++),
   # coefficient index varying slowest (column-major layout of the n_subject x d matrix B)
@@ -157,6 +158,7 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
 #' Default: \code{TRUE}.
 #' @param seed An optional integer for setting the random seed to ensure reproducibility. Default: \code{NULL}.
 #' @param tol A numeric tolerance value to prevent numerical overflow and underflow in the model. Default: \code{1e-20}.
+#' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
 #' @param add_intercept Logical. If \code{TRUE}, adds a column of ones (intercept) to the covariate matrices
 #' \code{X_train} and \code{X_test}. Default: \code{TRUE}.
 #'
@@ -211,7 +213,7 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
 #' @export
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
-BMLMM_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, add_intercept = TRUE){
+BMLMM_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, add_intercept = TRUE, cdp_control = NULL){
   if(!is.null(seed))
     set.seed(seed)
   n_train = dim(X_train)[1]
@@ -234,15 +236,15 @@ BMLMM_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test,
   subject_id = c(subject_id_train, subject_id_test)
   obs_ind = c(rep(TRUE, n_train), rep(FALSE, n_test))
   if(model == "BMTrees")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, cdp_control = cdp_control)
   else if(model == "BMTrees_R")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE, seed, tol)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE, seed, tol, cdp_control = cdp_control)
   else if(model == "BMTrees_RE")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE, seed, tol)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE, seed, tol, cdp_control = cdp_control)
   else if(model == "mixedBART")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, seed, tol)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, seed, tol, cdp_control = cdp_control)
   else
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, cdp_control = cdp_control)
   subj <- unique(as.character(subject_id_train)); d_z <- ncol(Z)
   cn <- paste0(rep(subj, times = d_z), "_coef", rep(seq_len(d_z), each = length(subj)))
   for (nm in c("post_B", "post_B_tau_samples")) if (!is.null(model[[nm]]) && ncol(model[[nm]]) == length(cn)) colnames(model[[nm]]) <- cn

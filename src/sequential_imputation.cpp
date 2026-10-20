@@ -72,7 +72,7 @@ using namespace Rcpp;
 
 
 // [[Rcpp::export]]
-List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees = true, bool binary_outcome = false, int nburn = 0, int npost = 3, int skip = 1, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-20, int ncores = 0, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, double correct_prob = 0) {
+List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees = true, bool binary_outcome = false, int nburn = 0, int npost = 3, int skip = 1, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-20, int ncores = 0, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, double correct_prob = 0, Nullable<List> cdp_control = R_NilValue) {
   //Rcpp::Environment base("package:base");
   //Rcpp::Environment G = Rcpp::Environment::global_env();
 
@@ -112,9 +112,9 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       CharacterVector subject_id_obs = subject_id[Y_obs_ind];
       IntegerVector row_id_obs = seqC(0, Y.length() - 1)[Y_obs_ind];
       if(outcome_BMTrees){
-        chain_collection.push_back(new bmtrees(clone(Y_obs), clone(X_obs), clone(Z_obs), clone(subject_id_obs), clone(row_id_obs), binary_outcome, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, true));
+        chain_collection.push_back(new bmtrees(clone(Y_obs), clone(X_obs), clone(Z_obs), clone(subject_id_obs), clone(row_id_obs), binary_outcome, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, true, cdp_control));
       }else{
-        chain_collection.push_back(new bmlmm(clone(Y_obs), clone(X_obs), clone(Z_obs), clone(subject_id_obs), clone(row_id_obs), binary_outcome, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, true));
+        chain_collection.push_back(new bmlmm(clone(Y_obs), clone(X_obs), clone(Z_obs), clone(subject_id_obs), clone(row_id_obs), binary_outcome, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, true, cdp_control));
       }
       break;
     }
@@ -127,9 +127,9 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     CharacterVector subject_id_train = subject_id[!R(_,i+1)];
     IntegerVector row_id_obs = seqC(0, y_t.length() - 1)[!R(_,i+1)];
     if(type[i+1] == true){
-      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), true, CDP_residual, CDP_re, tol, ntrees, 2.0, pi_CDP, (correct_prob > 0) || sum(R(_,i+1))));
+      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), true, CDP_residual, CDP_re, tol, ntrees, 2.0, pi_CDP, (correct_prob > 0) || sum(R(_,i+1)), cdp_control));
     }else{
-      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), false, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, (correct_prob > 0) || sum(R(_,i+1))));
+      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), false, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, (correct_prob > 0) || sum(R(_,i+1)), cdp_control));
     }
 
   }
@@ -555,7 +555,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
 
 
 // [[Rcpp::export]]
-List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary = false, long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-40, long ntrees = 200, double pi_CDP = 0.9, double k = 2.0){
+List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary = false, long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-40, long ntrees = 200, double pi_CDP = 0.9, double k = 2.0, Nullable<List> cdp_control = R_NilValue){
   NumericMatrix Z_obs;
   NumericMatrix Z_test;
   NumericVector Y_obs = Y[obs_ind];
@@ -566,7 +566,7 @@ List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVe
 
   CharacterVector subject_id_obs = subject_id[obs_ind];
   IntegerVector row_id_obs = seqC(1, Y.length())[obs_ind];
-  bmtrees model = bmtrees(clone(Y_obs), clone(X_obs), clone(Z_obs), subject_id_obs, row_id_obs, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, true);
+  bmtrees model = bmtrees(clone(Y_obs), clone(X_obs), clone(Z_obs), subject_id_obs, row_id_obs, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, true, cdp_control);
 
   NumericVector Y_test = Y[!obs_ind];
   NumericMatrix X_test = row_matrix(X, !obs_ind);
@@ -690,7 +690,7 @@ List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVe
 
 
 // [[Rcpp::export]]
-List BMLMM_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary = false, long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-40){
+List BMLMM_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary = false, long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-40, Nullable<List> cdp_control = R_NilValue){
   NumericMatrix Z_obs;
   NumericMatrix Z_test;
   NumericVector Y_obs = Y[obs_ind];
@@ -701,7 +701,7 @@ List BMLMM_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVect
 
   CharacterVector subject_id_obs = subject_id[obs_ind];
   IntegerVector row_id_obs = seqC(1, Y.length())[obs_ind];
-  bmlmm model = bmlmm(clone(Y_obs), clone(X_obs), clone(Z_obs), subject_id_obs, row_id_obs, binary, CDP_residual, CDP_re, tol, 200, 2.0, 0.9, true);
+  bmlmm model = bmlmm(clone(Y_obs), clone(X_obs), clone(Z_obs), subject_id_obs, row_id_obs, binary, CDP_residual, CDP_re, tol, 200, 2.0, 0.9, true, cdp_control);
   NumericVector Y_test = Y[!obs_ind];
   NumericMatrix X_test = row_matrix(X, !obs_ind);
 

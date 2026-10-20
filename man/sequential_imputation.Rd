@@ -22,7 +22,9 @@ sequential_imputation(
   k = 2,
   ntrees = 200,
   reordering = TRUE,
-  pi_DP = 0.9
+  pi_DP = 0.9,
+  ncores = 1,
+  cdp_control = NULL
 )
 }
 \arguments{
@@ -63,6 +65,10 @@ sequential_imputation(
 \item{reordering}{A logical value indicating whether to apply a reordering strategy for sorting covariates based on missingness. Default: \code{TRUE}.}
 
 \item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
+
+\item{ncores}{Number of threads for the within-iteration BART updates (1 = serial, previous behavior). Default: \code{1}.}
+
+\item{cdp_control}{Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.}
 }
 \value{
 A list containing:

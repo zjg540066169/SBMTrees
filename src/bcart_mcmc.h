@@ -52,7 +52,7 @@ using namespace Rcpp;
 // [[Rcpp::export]]
 List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool binary = false,
                 long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = true,
-                Nullable<long> seed = R_NilValue, long ntrees = 200, double pi_CDP = 0.9, double k = 2.0){
+                Nullable<long> seed = R_NilValue, long ntrees = 200, double pi_CDP = 0.9, double k = 2.0, Nullable<List> cdp_control = R_NilValue){
   NumericVector Y_obs = Y[obs_ind];
   NumericMatrix X_obs = row_matrix(X, obs_ind);
   NumericMatrix X_test = row_matrix(X, !obs_ind);
@@ -87,6 +87,7 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
     M = pow((double)N, (double)(runif(1, 0, 0.5)[0]));
     tau = DP(List::create(Named("p") = 1, Named("sd") = binary ? 1.0 : sig_est, Named("pi") = pi_CDP),
              M, sqrt((double)N), N, true);
+    cdp_attach(tau, cdp_control);
     tau_samples = NumericVector(as<NumericMatrix>(tau["samples"])(_, 0));
   }
 

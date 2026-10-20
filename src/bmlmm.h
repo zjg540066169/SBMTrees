@@ -66,7 +66,7 @@ class bmlmm : public bm{
 public:
   ~bmlmm() override { }
 
-  bmlmm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train) {     // Constructor
+  bmlmm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true, Rcpp::Nullable<Rcpp::List> cdp_control = R_NilValue) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train, cdp_control) {     // Constructor
     if(train){
       arma::mat copy_X = as_arma_mat(this->X);
       beta = update_beta(copy_X, as_arma_vec(this->Y - re - tau_samples), sigma);

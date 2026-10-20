@@ -20,7 +20,8 @@ BMLMM_prediction(
   verbose = TRUE,
   seed = NULL,
   tol = 1e-20,
-  add_intercept = TRUE
+  add_intercept = TRUE,
+  cdp_control = NULL
 )
 }
 \arguments{
@@ -66,6 +67,8 @@ Default: \code{TRUE}.}
 
 \item{add_intercept}{Logical. If \code{TRUE}, adds a column of ones (intercept) to the covariate matrices
 \code{X_train} and \code{X_test}. Default: \code{TRUE}.}
+
+\item{cdp_control}{Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.}
 }
 \value{
 A list containing posterior samples and predictions:

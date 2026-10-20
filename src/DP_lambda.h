@@ -604,8 +604,11 @@ inline void cdp_sams_attempt(const arma::mat& Xm, Rcpp::IntegerVector& cluster, 
     ll_cur = ll2; ss = ss2; V = V2; w = w2; if(Qcur) *Qcur = Q2;
   }
 }
-inline double cdp_opt(Rcpp::Function& g, const char* nm, double def){
-  SEXP v = g(nm, def); if(Rf_isNull(v)) return def; return Rcpp::as<double>(v);
+// CDP settings: the named list parameters$cdp of the CDP state (set by the model constructors from the cdp_control argument of
+// the R functions); a missing element means the default. No R options are read.
+inline double cdp_opt(const Rcpp::List& ctl, const char* nm, double def){
+  if(ctl.size() == 0 || !ctl.containsElementNamed(nm)) return def;
+  SEXP v = ctl[nm]; if(Rf_isNull(v)) return def; return Rcpp::as<double>(v);
 }
 
 // same as cdp_loglik, returns false instead of throwing when A is numerically not positive definite
@@ -942,20 +945,21 @@ inline bool cdp_mmix_map(const arma::vec& V, double M, double Mp, arma::vec& Vp)
   return true;
 }
 
-// speed: all cdp.* options, read once per call of update_DP_normal_exact (each getOption is an R call); same defaults as before
+// all CDP settings, read once per call of update_DP_normal_exact from the CDP state; same defaults as before
 struct cdp_opts { double sams = 0, sams_w = 2, sams_lab = 1, sams_anchor = 2, sams_sig = 0, padj = 0, prnd = 0, Mnc = 0, lam = 0, sig = 0,
   mmix = 0, smix = 0, fast = 0, skip = 0, sams_only = 0, timing = 0, smix_sd = 0.15, mmix_sd = 0.7, Mnc_type = 1, Mnc_set = 0, Mnc_sd = 0.5,
   lam_w = 1.0, inner = 1; };
-inline cdp_opts cdp_read_opts(){
-  Rcpp::Function g("getOption"); cdp_opts o;
-  o.sams = cdp_opt(g, "cdp.sams", 0); o.sams_w = cdp_opt(g, "cdp.sams.w", 2); o.sams_lab = cdp_opt(g, "cdp.sams.lab", 1);
-  o.sams_anchor = cdp_opt(g, "cdp.sams.anchor", 2); o.sams_sig = cdp_opt(g, "cdp.sams.sig", 0);
-  o.padj = cdp_opt(g, "cdp.perm_adj", 0); o.prnd = cdp_opt(g, "cdp.perm_rnd", 0); o.Mnc = cdp_opt(g, "cdp.Mnc", 0); o.lam = cdp_opt(g, "cdp.lam", 0);
-  o.sig = cdp_opt(g, "cdp.sig", 0); o.mmix = cdp_opt(g, "cdp.mmix", 0); o.smix = cdp_opt(g, "cdp.smix", 0); o.fast = cdp_opt(g, "cdp.fast", 0);
-  o.skip = cdp_opt(g, "cdp.skip", 0); o.sams_only = cdp_opt(g, "cdp.sams.only", 0); o.timing = cdp_opt(g, "cdp.timing", 0);
-  o.smix_sd = cdp_opt(g, "cdp.smix_sd", 0.15); o.mmix_sd = cdp_opt(g, "cdp.mmix_sd", 0.7);
-  o.Mnc_type = cdp_opt(g, "cdp.Mnc_type", 1); o.Mnc_set = cdp_opt(g, "cdp.Mnc_set", 0); o.Mnc_sd = cdp_opt(g, "cdp.Mnc_sd", 0.5);
-  o.lam_w = cdp_opt(g, "cdp.lam_w", 1.0); o.inner = cdp_opt(g, "cdp.inner", 1);
+inline cdp_opts cdp_read_opts(const Rcpp::List& parameters){
+  Rcpp::List g; if(parameters.containsElementNamed("cdp") && !Rf_isNull(parameters["cdp"])) g = Rcpp::List(parameters["cdp"]);
+  cdp_opts o;
+  o.sams = cdp_opt(g, "sams", 0); o.sams_w = cdp_opt(g, "sams_w", 2); o.sams_lab = cdp_opt(g, "sams_lab", 1);
+  o.sams_anchor = cdp_opt(g, "sams_anchor", 2); o.sams_sig = cdp_opt(g, "sams_sig", 0);
+  o.padj = cdp_opt(g, "perm_adj", 0); o.prnd = cdp_opt(g, "perm_rnd", 0); o.Mnc = cdp_opt(g, "Mnc", 0); o.lam = cdp_opt(g, "lam", 0);
+  o.sig = cdp_opt(g, "sig", 0); o.mmix = cdp_opt(g, "mmix", 0); o.smix = cdp_opt(g, "smix", 0); o.fast = cdp_opt(g, "fast", 0);
+  o.skip = cdp_opt(g, "skip", 0); o.sams_only = cdp_opt(g, "sams_only", 0); o.timing = cdp_opt(g, "timing", 0);
+  o.smix_sd = cdp_opt(g, "smix_sd", 0.15); o.mmix_sd = cdp_opt(g, "mmix_sd", 0.7);
+  o.Mnc_type = cdp_opt(g, "Mnc_type", 1); o.Mnc_set = cdp_opt(g, "Mnc_set", 0); o.Mnc_sd = cdp_opt(g, "Mnc_sd", 0.5);
+  o.lam_w = cdp_opt(g, "lam_w", 1.0); o.inner = cdp_opt(g, "inner", 1);
   return o;
 }
 // speed: the two N x H kernel caches are kept for the whole call (no reallocation per sweep)
@@ -964,7 +968,7 @@ struct cdp_work { cdp_kern kern, k2; double mm_n = 0.0, mm_acc = 0.0; };   // mm
 inline Rcpp::List update_DP_normal_exact_core(Rcpp::NumericMatrix X, Rcpp::List tau, double L, double U, bool allow_sams,
                                               const cdp_opts* opt = nullptr, cdp_work* wk = nullptr){
   using namespace Rcpp;
-  cdp_opts o_loc; if(!opt){ o_loc = cdp_read_opts(); opt = &o_loc; }
+  cdp_opts o_loc; if(!opt){ o_loc = cdp_read_opts(Rcpp::List(tau["parameters"])); opt = &o_loc; }
   const cdp_opts& O = *opt;
   cdp_work w_loc; cdp_work& WK = wk ? *wk : w_loc;
   // SAMS (agent sams, src_v6)
@@ -1337,7 +1341,7 @@ inline Rcpp::List update_DP_normal_exact_core(Rcpp::NumericMatrix X, Rcpp::List 
 // cdp.inner = r (default 1): r sweeps per call; the SAMS attempts are made only in the last one (the other moves in every one).
 // Each sweep leaves the posterior invariant, so their composition does. The diag_ counters are summed over the r sweeps.
 inline Rcpp::List update_DP_normal_exact(Rcpp::NumericMatrix X, Rcpp::List tau, double L, double U){
-  const cdp_opts O = cdp_read_opts();          // speed: options read once per call; kernel caches kept for the whole call
+  const cdp_opts O = cdp_read_opts(Rcpp::List(tau["parameters"]));   // settings read once per call; kernel caches kept for the whole call
   cdp_work wk;
   const int inner = std::max(1, (int)O.inner);
   if(inner == 1) return update_DP_normal_exact_core(X, tau, L, U, true, &O, &wk);
@@ -1353,6 +1357,12 @@ inline Rcpp::List update_DP_normal_exact(Rcpp::NumericMatrix X, Rcpp::List tau, 
   return tau;
 }
 
+
+// store the CDP settings (the cdp_control argument of the R functions, a named list) in a CDP state: parameters$cdp
+inline void cdp_attach(Rcpp::List& state, const Rcpp::Nullable<Rcpp::List>& cdp_control){
+  if(cdp_control.isNull()) return;
+  Rcpp::List P = state["parameters"]; P["cdp"] = Rcpp::List(cdp_control); state["parameters"] = P;
+}
 
 // [[Rcpp::export]]
 List DP(List parameters, double M, long N_truncated, long N_sample, bool CDP = true){

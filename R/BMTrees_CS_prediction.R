@@ -20,6 +20,7 @@
 #' @param seed An optional integer for setting the random seed. Default: \code{NULL}.
 #' @param ntrees An integer specifying the number of trees in BART. Default: \code{200}.
 #' @param pi_DP A value between 0 and 1 for the empirical prior in the DP prior. Default: \code{0.9}.
+#' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
 #' @param k A numeric value for the BART shrinkage parameter. Default: \code{2.0}.
 #'
 #' @return A list containing posterior samples and predictions:
@@ -51,7 +52,7 @@
 #' @export
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
-BMTrees_CS_prediction = function(X_train, Y_train, X_test, model = c("BMTrees_R", "BART"), binary = FALSE, nburn = 3000L, npost = 4000L, verbose = TRUE, seed = NULL, ntrees = 200, pi_DP = 0.9, k = 2.0){
+BMTrees_CS_prediction = function(X_train, Y_train, X_test, model = c("BMTrees_R", "BART"), binary = FALSE, nburn = 3000L, npost = 4000L, verbose = TRUE, seed = NULL, ntrees = 200, pi_DP = 0.9, k = 2.0, cdp_control = NULL){
   model = match.arg(model)
   if(!is.null(seed))
     set.seed(seed)
@@ -64,7 +65,7 @@ BMTrees_CS_prediction = function(X_train, Y_train, X_test, model = c("BMTrees_R"
 
   fit = BCART_mcmc(as.matrix(X), as.numeric(Y), obs_ind, binary, nburn, npost, verbose,
                    CDP_residual = (model == "BMTrees_R"), seed = seed, ntrees = ntrees,
-                   pi_CDP = pi_DP, k = k)
+                   pi_CDP = pi_DP, k = k, cdp_control = cdp_control)
 
   return(list(
     post_tree_train = fit$post_x_hat,

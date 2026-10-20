@@ -58,11 +58,12 @@
 
 using namespace Rcpp;
 
+
 class bm{
 public:
   virtual ~bm() = default;
 
-  bm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true) {     // Constructor
+  bm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true, Rcpp::Nullable<Rcpp::List> cdp_control = R_NilValue) {     // Constructor
     if(train){
       this->tol = tol;
       this->CDP_residual = CDP_residual;
@@ -104,6 +105,7 @@ public:
       if(CDP_re){
         M_re = pow(n_subject, (double)(runif(1, 0, 0.5)[0]));
         B_tau = DP(List::create(Named("p") = d, Named("cov") = as<NumericMatrix>(inverse_wishart_matrix)), M_re, sqrt(n_subject), n_subject, true);
+        cdp_attach(B_tau, cdp_control);
         B_tau_samples = as<NumericMatrix>(B_tau["samples"]);
         Covariance = as<NumericMatrix>(B_tau["Sigma"]);
       }
@@ -122,6 +124,7 @@ public:
           else
             tau = DP(List::create(Named("p") = 1, Named("sd") = (double)lmm["sigma"], Named("pi") = pi_CDP), M, sqrt(N), N, true);
         }
+        cdp_attach(tau, cdp_control);
         tau_samples = NumericVector(as<NumericMatrix>(tau["samples"])(_,0));
         //Rcout <<tau_samples << std::endl;
       }
