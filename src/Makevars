@@ -16,3 +16,7 @@ else
   ## Linux: Use system's BLAS and LAPACK
   PKG_LIBS = $(LAPACK_LIBS) $(BLAS_LIBS) $(FLIBS) -L$(R_HOME)/lib
 endif
+## Link the BART support units needed by the threaded update (randomkit
+## RNG streams) and the probit latent draws (rtnorm); other BART code is
+## header-defined and must not be compiled separately.
+OBJECTS = RcppExports.o sequential_imputation.o BART/randomkit.o BART/rtnorm.o

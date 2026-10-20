@@ -21,7 +21,7 @@ BMTrees_prediction(
   seed = NULL,
   tol = 1e-20,
   ntrees = 200,
-  pi_DP = 0.99,
+  pi_DP = 0.9,
   k = 2
 )
 }
@@ -62,7 +62,7 @@ Default: \code{TRUE}.}
 
 \item{ntrees}{An integer specifying the number of trees in BART. Default: \code{200}.}
 
-\item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.99}.}
+\item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
 
 \item{k}{A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values. Default: \code{2.0}.}
 }

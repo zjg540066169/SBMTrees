@@ -43,6 +43,176 @@
 
 using namespace Rcpp;
 
+/*
+ *  Exact update of the centred DP block.
+ *
+ *  Hidden atoms eta_t[h] iid N_p(0, lambda * Sigma), h = 1..H; weights w from sticks V; c = sum_h w_h eta_t[h];
+ *  centred atoms eta[h] = eta_t[h] - c (so sum_h w_h eta[h] = 0);  x_i | B_i = h ~ N_p(eta[h], Sigma).
+ *  For the residual block p = 1 and Sigma = sigma^2; for the random-effects block x_i = b_i and Sigma is q x q.
+ *  With u_i = e_{B_i} - w (rows of U):  X = U eta_t + E, rows of E iid N_p(0, Sigma), so
+ *     X | B, w, lambda, Sigma ~ MatrixNormal(0, C, Sigma),  C = I + lambda U U',
+ *     eta_t | rest ~ MatrixNormal(A^{-1} U'X, A^{-1}, Sigma),  A = I/lambda + U'U,
+ *     U'U = diag(n) - n w' - w n' + N w w',   U'X = S - w (1'X),   S[h,] = sum of the rows of X allocated to h.
+ *  Sweep:
+ *     1 allocations | centred atoms, w, Sigma
+ *     2 sticks, one at a time: proposal V_h' ~ Beta(1 + n_h, M + n_{>h}); accepted with the ratio of
+ *       p(X | B, w, lambda, Sigma), i.e. with the hidden atoms integrated out
+ *     3 M | V
+ *     4 eta_t | rest (joint draw)       5 c and centred atoms
+ *     6 lambda | eta_t, Sigma           7 Sigma | rest
+ */
+
+struct cdp_ss { arma::vec nh; arma::mat S; arma::rowvec sx; arma::mat Sinv; double lambda; double N; int p; };
+
+inline arma::vec cdp_weights(const arma::vec& V){
+  const int H = V.n_elem; arma::vec w(H); double rem = 1.0;
+  for(int h = 0; h < H; ++h){ w(h) = V(h) * rem; rem *= (1.0 - V(h)); }
+  return w;
+}
+
+// log p(X | B, w, lambda, Sigma) up to terms that do not depend on w:
+//   -(p/2) log|A(w)| + (1/2) tr(Sigma^{-1} (U'X)' A(w)^{-1} (U'X))
+inline double cdp_loglik(const arma::vec& w, const cdp_ss& ss, arma::mat* Rout = nullptr, arma::mat* Zout = nullptr){
+  arma::mat A = arma::diagmat(ss.nh) - ss.nh * w.t() - w * ss.nh.t() + ss.N * (w * w.t());
+  A.diag() += 1.0 / ss.lambda;
+  arma::mat R = arma::chol(A);                               // upper, A = R'R
+  arma::mat Uw = ss.S - w * ss.sx;                           // H x p
+  arma::mat Z = arma::solve(arma::trimatl(R.t()), Uw);       // R'Z = U'X, so Z'Z = (U'X)' A^{-1} (U'X)
+  const double logdet = 2.0 * arma::sum(arma::log(R.diag()));
+  const double quad = arma::trace(ss.Sinv * (Z.t() * Z));
+  if(Rout) *Rout = R;
+  if(Zout) *Zout = Z;
+  return -0.5 * ss.p * logdet + 0.5 * quad;
+}
+
+// average of rho-bar(m, H) = m/(m+1) [1 - (m/(m+2))^(H-1)] over m = n^u, u ~ Uniform(L, U)
+inline double cdp_rho_bar(double n, double H, double L, double U){
+  auto f = [&](double u){ const double m = std::pow(n, u); return m / (m + 1.0) * (1.0 - std::pow(m / (m + 2.0), H - 1.0)); };
+  const int K = 2000; const double h = (U - L) / K; double s = f(L) + f(U);
+  for(int i = 1; i < K; ++i) s += f(L + i * h) * ((i % 2) ? 4.0 : 2.0);
+  return s * h / 3.0 / (U - L);
+}
+
+inline Rcpp::List update_DP_normal_exact(Rcpp::NumericMatrix X, Rcpp::List tau, double L, double U){
+  using namespace Rcpp;
+  List parameters = tau["parameters"];
+  const bool uni = parameters.containsElementNamed("sd");
+  const long N = X.nrow();
+  const int p = as<int>(parameters["p"]);
+  double M = tau["M"];
+  double lambda = tau["lambda"];
+  double sigma = 1.0;
+  arma::mat Sigma(p, p, arma::fill::zeros);
+  if(uni){ sigma = tau["sigma"]; Sigma(0, 0) = sigma * sigma; }
+  else Sigma = as<arma::mat>(as<NumericMatrix>(tau["Sigma"]));
+  if(uni){ if(as<double>(parameters["mu"]) != 0.0) stop("exact CDP update requires mu = 0"); }
+  else { NumericVector mu0 = parameters["mu"]; for(int j = 0; j < mu0.length(); ++j) if(mu0[j] != 0.0) stop("exact CDP update requires mu = 0"); }
+
+  IntegerVector cluster = tau["cluster"];
+  NumericVector pi_r = tau["pi"];
+  NumericMatrix y_r = tau["y"];
+  const int H = y_r.nrow();
+  CharacterVector p_names = rownames(y_r);
+  arma::mat Xm = as<arma::mat>(X);
+  arma::mat Yt = tau.containsElementNamed("y_raw") ? as<arma::mat>(as<NumericMatrix>(tau["y_raw"])) : as<arma::mat>(y_r);
+  arma::vec w = as<arma::vec>(pi_r);
+  arma::vec V(H);
+  if(tau.containsElementNamed("V")) V = as<arma::vec>(as<NumericVector>(tau["V"]));
+  else { double rem = 1.0; for(int h = 0; h < H - 1; ++h){ double v = (rem > 0.0) ? w(h) / rem : 0.5; if(v > 1.0 - 1e-12) v = 1.0 - 1e-12; if(v < 1e-300) v = 1e-300; V(h) = v; rem -= w(h); } V(H - 1) = 1.0; w = cdp_weights(V); }
+
+  arma::mat Sinv = arma::inv_sympd(Sigma);
+  arma::rowvec cc = w.t() * Yt;
+  arma::mat eta = Yt.each_row() - cc;
+
+  // 1. allocations | centred atoms, w, Sigma
+  {
+    std::vector<double> logpi(H), logd(H), prob(H);
+    for(int j = 0; j < H; ++j) logpi[j] = std::log(w(j));
+    arma::rowvec dif(p);
+    for(long i = 0; i < N; ++i){
+      double mx = -INFINITY;
+      if(p == 1){
+        const double x = Xm(i, 0); const double hs = 0.5 * Sinv(0, 0);
+        for(int j = 0; j < H; ++j){ const double dd = x - eta(j, 0); logd[j] = logpi[j] - dd * dd * hs; if(logd[j] > mx) mx = logd[j]; }
+      }else{
+        for(int j = 0; j < H; ++j){
+          dif = Xm.row(i) - eta.row(j);
+          logd[j] = logpi[j] - 0.5 * arma::as_scalar(dif * Sinv * dif.t());
+          if(logd[j] > mx) mx = logd[j];
+        }
+      }
+      double sm = 0.;
+      for(int j = 0; j < H; ++j){ prob[j] = std::exp(logd[j] - mx); sm += prob[j]; }
+      double u = R::unif_rand() * sm;
+      int sel = H - 1; double cum = 0.;
+      for(int j = 0; j < H; ++j){ cum += prob[j]; if(u <= cum){ sel = j; break; } }
+      cluster[i] = sel;
+    }
+  }
+  cdp_ss ss; ss.nh = arma::vec(H, arma::fill::zeros); ss.S = arma::mat(H, p, arma::fill::zeros);
+  for(long i = 0; i < N; ++i){ ss.nh(cluster[i]) += 1.0; ss.S.row(cluster[i]) += Xm.row(i); }
+  ss.sx = arma::sum(Xm, 0); ss.Sinv = Sinv; ss.lambda = lambda; ss.N = (double)N; ss.p = p;
+
+  // 2. sticks, one at a time, hidden atoms integrated out;  3. M | V
+  if(H > 1){
+    arma::vec tail(H, arma::fill::zeros);
+    for(int h = H - 2; h >= 0; --h) tail(h) = tail(h + 1) + ss.nh(h + 1);
+    double ll_cur = cdp_loglik(w, ss);
+    for(int h = 0; h < H - 1; ++h){
+      arma::vec Vp = V;
+      double v = R::rbeta(1.0 + ss.nh(h), M + tail(h));
+      if(v > 1.0 - 1e-12) v = 1.0 - 1e-12;
+      Vp(h) = v;
+      arma::vec wp = cdp_weights(Vp);
+      const double ll_p = cdp_loglik(wp, ss);
+      if(std::log(R::unif_rand()) < ll_p - ll_cur){ V = Vp; w = wp; ll_cur = ll_p; }
+    }
+    double slog = 0.0; for(int h = 0; h < H - 1; ++h) slog += std::log(1.0 - V(h));
+    M = as<NumericVector>(rtgamma(1, H - 1, -1.0 / slog, pow(N, L), pow(N, U)))[0];
+  }else{ w(0) = 1.0; M = 0; }
+
+  // 4. hidden atoms | rest;  5. c and centred atoms
+  arma::mat R, Z;
+  cdp_loglik(w, ss, &R, &Z);
+  arma::mat G(H, p);
+  for(int j = 0; j < p; ++j) for(int h = 0; h < H; ++h) G(h, j) = R::norm_rand();
+  arma::mat Lc = arma::chol(Sigma, "lower");
+  Yt = arma::solve(arma::trimatu(R), Z) + arma::solve(arma::trimatu(R), G) * Lc.t();
+  cc = w.t() * Yt;
+  eta = Yt.each_row() - cc;
+
+  // 6. lambda | hidden atoms, Sigma
+  const double qf = arma::trace(Sinv * (Yt.t() * Yt));
+  lambda = rinvgamma(as<double>(parameters["a"]) + 0.5 * H * p, as<double>(parameters["b"]) + 0.5 * qf);
+
+  NumericMatrix y_out(H, p), yraw_out(H, p), samples(N, p);
+  for(int j = 0; j < p; ++j) for(int h = 0; h < H; ++h){ y_out(h, j) = eta(h, j); yraw_out(h, j) = Yt(h, j); }
+  arma::mat Res(N, p);
+  for(long i = 0; i < N; ++i) for(int j = 0; j < p; ++j){ samples(i, j) = eta(cluster[i], j); Res(i, j) = Xm(i, j) - eta(cluster[i], j); }
+  rownames(y_out) = p_names; rownames(yraw_out) = p_names;
+  NumericVector pi_out(H), V_out(H);
+  for(int h = 0; h < H; ++h){ pi_out[h] = w(h); V_out[h] = V(h); }
+  pi_out.names() = p_names;
+
+  tau["pi"] = pi_out; tau["V"] = V_out; tau["M"] = M; tau["y"] = y_out; tau["y_raw"] = yraw_out;
+  tau["cluster"] = cluster; tau["samples"] = samples; tau["lambda"] = lambda; parameters["lambda"] = lambda;
+
+  // 7. sigma^2 / Sigma | rest
+  if(uni){
+    const double v = parameters["v"]; const double k = parameters["k"];
+    tau["sigma"] = sqrt(rinvgamma((N + v + H) / 2.0, (k * v + arma::accu(Res % Res) + arma::accu(Yt % Yt) / lambda) / 2.0));
+    parameters["sigma"] = tau["sigma"];
+  }else{
+    arma::mat Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"]));
+    const double d = parameters["d"];
+    arma::mat scale = Psi + Res.t() * Res + (Yt.t() * Yt) / lambda;
+    NumericMatrix covariance = wrap(riwishArma(d + N + H, scale));
+    tau["Sigma"] = covariance; parameters["Sigma"] = covariance;
+  }
+  tau["parameters"] = parameters;
+  return tau;
+}
+
 // [[Rcpp::export]]
 List DP(List parameters, double M, long N_truncated, long N_sample, bool CDP = true){
 
@@ -61,8 +231,11 @@ List DP(List parameters, double M, long N_truncated, long N_sample, bool CDP = t
     p[0] = 1;
   }
   p.attr("names") = index;
+  // lambda prior calibrated by rho-bar (centred DP only)
+  if(CDP && N_truncated > 1) parameters["rho_bar"] = cdp_rho_bar((double)N_sample, (double)N_truncated, 0.0, 0.5);
   List samples_parameters = DP_sampler(N_truncated, parameters);
   NumericMatrix y = samples_parameters["y"];
+  NumericMatrix y_raw = clone(y);   // hidden (uncentred) atoms
   //Rcout << y << std::endl;
   std::string dist = as<std::string>(parameters["distribution"]);
 
@@ -83,9 +256,9 @@ List DP(List parameters, double M, long N_truncated, long N_sample, bool CDP = t
     }
     rownames(samples) = cluster;
     if(parameters.containsElementNamed("sd"))
-      return List::create(Named("samples") = samples, Named("cluster") = cluster, Named("pi") = p, Named("parameters") = parameters, Named("y") = y, Named("M") = M, Named("lambda") = parameters["lambda"], Named("sigma") = parameters["sigma"]);
+      return List::create(Named("samples") = samples, Named("cluster") = cluster, Named("pi") = p, Named("parameters") = parameters, Named("y") = y, Named("y_raw") = y_raw, Named("M") = M, Named("lambda") = parameters["lambda"], Named("sigma") = parameters["sigma"]);
     else
-      return List::create(Named("samples") = samples, Named("cluster") = cluster, Named("pi") = p, Named("parameters") = parameters, Named("y") = y, Named("M") = M, Named("lambda") = parameters["lambda"], Named("Sigma") = parameters["Sigma"]);
+      return List::create(Named("samples") = samples, Named("cluster") = cluster, Named("pi") = p, Named("parameters") = parameters, Named("y") = y, Named("y_raw") = y_raw, Named("M") = M, Named("lambda") = parameters["lambda"], Named("Sigma") = parameters["Sigma"]);
   }
   return List::create(Named("samples") = samples, Named("cluster") = cluster, Named("index") = index, Named("pi") = p, Named("parameters") = parameters, Named("y") = y, Named("lambda") = parameters["lambda"]);
 }
@@ -95,6 +268,9 @@ List update_DP_normal(NumericMatrix X, List tau, double L = 0, double U = 0.5){
   List parameters = tau["parameters"];
   double M = tau["M"];
   long N = X.nrow();
+  // centred DP: exact update (the code below is only reached when CDP is false)
+  if(strcmp(parameters["distribution"], "normal") == 0 && parameters.containsElementNamed("CDP") && as<bool>(parameters["CDP"]))
+    return update_DP_normal_exact(X, tau, L, U);
   if(strcmp(parameters["distribution"], "normal") == 0){
     int p = as<int>(parameters["p"]);
     double sigma = 1;
@@ -116,32 +292,52 @@ List update_DP_normal(NumericMatrix X, List tau, double L = 0, double U = 0.5){
     }else{
       lambda = rinvgamma(y.length() / 2 + as<double>(parameters["a"]), as<double>(parameters["b"]) + quadratic_form(y, as<NumericVector>(parameters["mu"]), Sigma) / 2);
     }
-   for(int i = 0 ; i < X.rows(); ++i){
-     NumericVector log_density(y.nrow());
-     NumericVector X_row = X(i, _);
-     for(int j = 0 ; j < y.nrow(); ++j){
-       NumericVector log_dens;
-       NumericVector mu = y(j,_);
-       //Rcout << mu[0] << std::endl;
-       double pj = pi[j];
-       if(parameters.containsElementNamed("sd")){
-       //if(p == 1){
-         log_dens = dnorm(X_row, mu[0], sigma, true);
-         log_density[j] = log_dens[0] + log(pj);
-       }else{
-         NumericMatrix X_ = NumericMatrix(1, X_row.length(), X_row.begin());
-         log_dens = wrap(dmvnorm(as<mat>(X_), mu, as<mat>(Sigma), true));
-         //Rcout << 456 << std::endl;
-
-         log_density[j] = log_dens[0] + log(pj);
-         //Rcout << log_density[j] << std::endl;
-       }
+   {
+     // Hot loop: cluster assignment. sigma/Sigma are shared across clusters,
+     // so the normal-density constants cancel in the softmax and only
+     // log(pi_h) plus the quadratic term matter; the categorical draw uses a
+     // single uniform via inverse CDF. Same conditional distribution as the
+     // previous dnorm/dmvnorm + sample() code, evaluated without per-row
+     // Rcpp allocations.
+     const int H = y.nrow();
+     const long Nrow = X.rows();
+     const bool uni = parameters.containsElementNamed("sd");
+     std::vector<double> logpi(H), logd(H), prob(H);
+     for(int j = 0; j < H; ++j) logpi[j] = std::log(pi[j]);
+     arma::mat Sinv;
+     arma::mat atoms;
+     int dp_ = 1;
+     if(!uni){
+       Sinv = arma::inv_sympd(as<arma::mat>(Sigma));
+       atoms = as<arma::mat>(y);
+       dp_ = y.ncol();
      }
-     //density = set_tol(density, tol);
-     log_density = log_density - max(log_density);
-     NumericVector density = exp(log_density) / sum(exp(log_density));
-     int selected = sample(seqC(0, y.nrow() - 1), 1, false, density)[0];
-     cluster[i] = selected;
+     const double inv2s2 = uni ? 1.0/(2.0*sigma*sigma) : 0.0;
+     arma::rowvec xr(dp_), dif(dp_);
+     for(long i = 0 ; i < Nrow; ++i){
+       double mx = -INFINITY;
+       if(uni){
+         const double x = X(i, 0);
+         for(int j = 0 ; j < H; ++j){
+           const double dd = x - y(j, 0);
+           logd[j] = logpi[j] - dd*dd*inv2s2;
+           if(logd[j] > mx) mx = logd[j];
+         }
+       }else{
+         for(int c = 0; c < dp_; ++c) xr(c) = X(i, c);
+         for(int j = 0 ; j < H; ++j){
+           dif = xr - atoms.row(j);
+           logd[j] = logpi[j] - 0.5*arma::as_scalar(dif * Sinv * dif.t());
+           if(logd[j] > mx) mx = logd[j];
+         }
+       }
+       double sm = 0.;
+       for(int j = 0; j < H; ++j){ prob[j] = std::exp(logd[j] - mx); sm += prob[j]; }
+       double u = R::unif_rand() * sm;
+       int sel = H - 1; double cum = 0.;
+       for(int j = 0; j < H; ++j){ cum += prob[j]; if(u <= cum){ sel = j; break; } }
+       cluster[i] = sel;
+     }
    }
 
     tau["cluster"] = cluster;
@@ -437,6 +633,21 @@ NumericMatrix predict_tau(List tau, long N = 1){
   return predicted_value;
 }
 
+// Proposal draw matching the truncated stick-breaking predictive: sample one
+// atom with stick weights pi over all H atoms (occupied or not). This is
+// exactly the mixture that predict_probability_log (Table 1) evaluates, so
+// using it as the proposal keeps the MH ratio in sequential imputation exact.
+inline NumericMatrix predict_tau_stick(List tau, long N = 1){
+  NumericVector pi = tau["pi"];
+  NumericMatrix y = tau["y"];
+  NumericMatrix predicted_value(N, y.ncol());
+  for(long i = 0; i < N; ++i){
+    int c = sample(seqC(0, pi.length() - 1), 1, true, pi)[0];
+    predicted_value(i, _) = y(c, _);
+  }
+  return predicted_value;
+}
+
 // [[Rcpp::export]]
 NumericVector probit_probability_tau(List tau, NumericVector y_input){
   NumericMatrix y = tau["y"];     // K x 1
@@ -518,6 +729,57 @@ double normal_loglik_tau_scalar(List tau, double y, double sigma) {
     if(R_finite(log_terms[k])) sum_exp += std::exp(log_terms[k] - m);
   }
   return m + std::log(sum_exp);
+}
+
+
+// Unit-test hooks: expose the cluster-assignment softmax probabilities so the
+// rewritten hot loop can be verified from R against dnorm/dmvnorm.
+// [[Rcpp::export]]
+NumericMatrix test_dp_assign_prob_uni(NumericVector x, NumericVector atoms, NumericVector pi, double sigma){
+  const int H = atoms.length();
+  const int n = x.length();
+  NumericMatrix P(n, H);
+  std::vector<double> logpi(H), logd(H);
+  for(int j = 0; j < H; ++j) logpi[j] = std::log(pi[j]);
+  const double inv2s2 = 1.0/(2.0*sigma*sigma);
+  for(int i = 0; i < n; ++i){
+    double mx = -INFINITY;
+    for(int j = 0; j < H; ++j){
+      double dd = x[i] - atoms[j];
+      logd[j] = logpi[j] - dd*dd*inv2s2;
+      if(logd[j] > mx) mx = logd[j];
+    }
+    double sm = 0.;
+    for(int j = 0; j < H; ++j){ P(i,j) = std::exp(logd[j] - mx); sm += P(i,j); }
+    for(int j = 0; j < H; ++j) P(i,j) /= sm;
+  }
+  return P;
+}
+
+// [[Rcpp::export]]
+NumericMatrix test_dp_assign_prob_mv(NumericMatrix X, NumericMatrix atoms, NumericVector pi, NumericMatrix Sigma){
+  const int H = atoms.nrow();
+  const int n = X.nrow();
+  const int d = atoms.ncol();
+  NumericMatrix P(n, H);
+  arma::mat Sinv = arma::inv_sympd(as<arma::mat>(Sigma));
+  arma::mat A = as<arma::mat>(atoms);
+  std::vector<double> logpi(H), logd(H);
+  for(int j = 0; j < H; ++j) logpi[j] = std::log(pi[j]);
+  arma::rowvec xr(d), dif(d);
+  for(int i = 0; i < n; ++i){
+    for(int c = 0; c < d; ++c) xr(c) = X(i, c);
+    double mx = -INFINITY;
+    for(int j = 0; j < H; ++j){
+      dif = xr - A.row(j);
+      logd[j] = logpi[j] - 0.5*arma::as_scalar(dif * Sinv * dif.t());
+      if(logd[j] > mx) mx = logd[j];
+    }
+    double sm = 0.;
+    for(int j = 0; j < H; ++j){ P(i,j) = std::exp(logd[j] - mx); sm += P(i,j); }
+    for(int j = 0; j < H; ++j) P(i,j) /= sm;
+  }
+  return P;
 }
 
 

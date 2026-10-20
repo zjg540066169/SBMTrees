@@ -66,7 +66,7 @@ class bmtrees : public bm{
 public:
   ~bmtrees() override { delete tree; }
 
-  bmtrees(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.99, bool train = true) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train) {     // Constructor
+  bmtrees(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train) {     // Constructor
     tree = nullptr;
     if(train){
       tree = new bart_model(this->X, this->Y - re - tau_samples, 100L, false, false, false,  ntrees, R_NilValue, k);
@@ -76,7 +76,7 @@ public:
         tree -> update(50, 50, 1, false, 10L);
 
       tree_pre = colMeans(tree->predict(this->X));
-      sigma = tree->get_sigma();
+      sigma = binary ? 1.0 : tree->get_sigma();
     }
   }
 
@@ -97,7 +97,8 @@ public:
 
     NumericVector Y_ = Y - re - tau_samples;
     tree->set_data(X, Y_);
-    List tree_obj = tree -> update(sigma, 1, 1, 1, false, 1L);
+    // two sweeps of the trees, both given the model's sigma
+    List tree_obj = tree -> update(sigma, 1, 1, 1, false, 1L, false);
     tree_pre = tree_obj["yhat.train.mean"];
     // if(CDP_re || CDP_residual)
     //   tree_pre_mean = mean(tree_pre);
@@ -125,6 +126,36 @@ public:
       Rcout << "update BART" << std::endl;
 
     update_tree();
+    update_after_tree(verbose);
+  }
+
+  // Threaded-update split: prep/core/post together do exactly what
+  // update_tree() does (set_data and finalize are Rcpp -> main thread; the
+  // draws in update_core run off-thread on the rk stream), and update_rest()
+  // is the remainder of update_all(). Serial callers keep using update_all().
+  void update_tree_prep() override{
+    NumericVector Y_ = Y - re - tau_samples;
+    tree->set_data(X, Y_);
+  }
+
+  void update_tree_core() override{
+    tree->update_core(sigma);
+  }
+
+  void update_tree_post() override{
+    tree_pre = tree->finalize_update();
+  }
+
+  void update_rest(bool verbose = false) override{
+    update_after_tree(verbose);
+  }
+
+  void seed_tree_rng() override{
+    if(tree)
+      tree->seed_rk((unsigned long)(R::unif_rand() * 4294967295.0));
+  }
+
+  void update_after_tree(bool verbose = false){
     if(verbose)
       Rcout << "update residual" << std::endl;
     NumericVector residual_tem = Y - re - tree_pre;
@@ -175,13 +206,14 @@ public:
     re = cal_random_effects(z, subject_id, B, subject_to_B, Covariance, binary);
 
     if(binary){
+      // scalar rejection sampler (BART rtnorm) instead of per-row Rcpp
+      // rtruncnorm allocations; same truncated-normal distribution
       for(int i = 0; i < N; ++i){
+        double m_i = tree_pre[i] + re[i] + tau_samples[i];
         if(Y_original[i] == 0){
-          NumericVector mean_y = rtruncnorm(1, tree_pre[i] + re[i] + tau_samples[i], sigma, R_NegInf, 0);
-          Y[i] = mean_y[0];
+          Y[i] = -rtnorm(-m_i, 0., sigma, tn_gen);
         }else{
-          NumericVector mean_y = rtruncnorm(1, tree_pre[i] + re [i] + tau_samples[i], sigma, 0, R_PosInf);
-          Y[i] = mean_y[0];
+          Y[i] = rtnorm(m_i, 0., sigma, tn_gen);
         }
       }
       if(verbose)

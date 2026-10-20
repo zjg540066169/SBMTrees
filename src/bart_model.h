@@ -44,6 +44,8 @@
 #include "BART/bart.h"
 #include<stdio.h>
 #include "BART/cpwbart.h"
+#include "BART/rk_rn.h"
+#include "BART/rtnorm.h"
 
 #endif
 #ifndef RCPP_H_
@@ -212,6 +214,14 @@ private:
   arn gen;
   bart bm;
 
+  // Thread-capable tree-update path: private randomkit stream plus buffers
+  // filled by update_core() (pure C++, safe off the R thread) and consumed by
+  // finalize_update() (Rcpp, main thread only). The serial update() path keeps
+  // using the R RNG.
+  rk_rn rkgen;
+  std::string core_trees;
+  std::vector<double> core_fit;
+
 public:
   bart_model(){};
 
@@ -270,6 +280,7 @@ public:
       arma::colvec resid = y_r - x_r*coef;
       double sig2 = arma::as_scalar(arma::trans(resid)*resid/(n-p));
       sigest = pow(sig2, 0.5);
+      sigma = sigest;   // starting sigma for the warm-up sweeps (as in PSPI's bart_model)
     }
 
     NumericVector qch;
@@ -317,7 +328,9 @@ public:
     return update(this->sigma, nburn, npost, skip, verbose, print_every);
   };
 
-  List update(double sigma, long nburn, long npost, int skip, bool verbose = false, long print_every = 100L){
+  // draw_sigma = false: every sweep uses the passed sigma (the model's sigma inside a Gibbs sampler); true: BART's own
+  // inverse-chi-square sigma step after each sweep (plain BART; used for the warm-up only)
+  List update(double sigma, long nburn, long npost, int skip, bool verbose = false, long print_every = 100L, bool draw_sigma = true){
     this->sigma = sigma; // Update internal sigma with passed value
 
     Rcpp::NumericVector trmean(n);
@@ -348,13 +361,15 @@ public:
       // Draw BART (Updates trees and returns acceptance)
       bm.draw(this->sigma, gen);
 
-      // Update Sigma (Gibbs step)
-      double restemp = 0, rss=0.0;
-      for(size_t k=0; k<n; k++) {
-        restemp = (this->iy[k] - bm.f(k));
-        rss += restemp*restemp;
+      // Update Sigma (Gibbs step of plain BART)
+      if(draw_sigma) {
+        double restemp = 0, rss=0.0;
+        for(size_t k=0; k<n; k++) {
+          restemp = (this->iy[k] - bm.f(k));
+          rss += restemp*restemp;
+        }
+        this->sigma = sqrt((nu*lambda + rss)/gen.chi_square(n+nu));
       }
-      this->sigma = sqrt((nu*lambda + rss)/gen.chi_square(n+nu));
 
       if(i>=nburn) {
         for(size_t k=0; k<n; k++) trmean[k]+=bm.f(k);
@@ -418,13 +433,55 @@ public:
 #endif
   };
 
+  void seed_rk(unsigned long s){ rkgen.seed(s); }
+
+  // Pure-C++ mirror of update(sigma, 1, 1, 1, false, 1L, false): two sweeps of the
+  // trees, both given the model's sigma, using the rk stream instead of the R RNG.
+  // MUST NOT touch the R API: only called from worker threads.
+  void update_core(double sigma_pass){
+    this->sigma = sigma_pass;
+    std::stringstream treess;
+    treess.precision(10);
+    treess << 1 << " " << ntrees << " " << p << endl;
+    for(int it = 0; it < 2; ++it) bm.draw(this->sigma, rkgen);
+    core_fit.resize(n);
+    for(size_t k=0; k<n; k++) core_fit[k] = bm.f(k);
+    for(size_t j=0; j<(size_t)ntrees; j++) treess << bm.gettree(j);
+    core_trees = treess.str();
+  }
+
+  // Main-thread half: assemble the Rcpp tree_object from the core buffers.
+  NumericVector finalize_update(){
+    NumericVector trmean(n);
+    for(size_t k=0; k<n; k++) trmean[k] = core_fit[k] + fmean;
+
+    xinfo& xi = bm.getxinfo();
+    Rcpp::List xiret(xi.size());
+    for(size_t i=0; i<xi.size(); i++) {
+      Rcpp::NumericVector vtemp(xi[i].size());
+      std::copy(xi[i].begin(), xi[i].end(), vtemp.begin());
+      xiret[i] = Rcpp::NumericVector(vtemp);
+    }
+    Rcpp::List treesL;
+    treesL["cutpoints"] = xiret;
+    treesL["trees"] = Rcpp::CharacterVector(core_trees);
+
+    Rcpp::List ret;
+    ret["treedraws"] = treesL;
+    ret["mu"] = fmean;
+    ret["yhat.train.mean"] = trmean;
+    ret["sigma"] = NumericVector::create(this->sigma);
+    this->tree_object = ret;
+    return trmean;
+  }
+
   // --- CRITICAL DATA UPDATE FUNCTIONS ---
 
   void set_data(NumericMatrix x_train, NumericVector y_train){
     n = y_train.length();
 
-    // 1. Update Y
-    this->fmean = mean(y_train);
+    // 1. Update Y. The centring constant fmean is fixed at its value from the constructor (as in wbart): re-centring
+    // here would make the prior centre of f depend on the current state of the other parameters.
     // Deep copy to member variable
     this->stored_yv = clone(y_train) - this->fmean;
     // Update internal pointer to point to valid member memory
@@ -448,8 +505,7 @@ public:
   void set_Y(NumericVector y_train){
     n = y_train.length();
 
-    // 1. Update Y
-    this->fmean = mean(y_train);
+    // 1. Update Y (fmean fixed at its value from the constructor, see set_data)
     // Deep copy to member variable
     this->stored_yv = clone(y_train) - this->fmean;
     // Update internal pointer

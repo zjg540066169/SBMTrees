@@ -40,63 +40,85 @@
 using namespace Rcpp;
 using namespace std;
 
-NumericMatrix update_B(NumericVector re, NumericMatrix Z, CharacterVector subject_id, NumericMatrix Mu, std::unordered_map<std::string, int> subject_to_B, NumericMatrix Covariance, double sigma){
-  NumericMatrix B(subject_to_B.size(), Z.ncol());
+// Per-subject Gibbs draw of b_i | rest ~ MVN(V (Cov^{-1} mu_i + Z_i' r_i / s^2),
+// V), V = (Cov^{-1} + Z_i'Z_i/s^2)^{-1} (Web Algorithm 1, Step 19). One pass
+// over rows accumulates Z'Z and Z'r per subject; same conditional distribution
+// as the previous per-subject Rcpp implementation, drawn as mu + chol(V) z.
+inline void updateB_moments(NumericVector& re, NumericMatrix& Z, CharacterVector& subject_id, NumericMatrix& Mu, std::unordered_map<std::string, int>& subject_to_B, NumericMatrix& Covariance, double sigma, std::vector<arma::vec>& means, std::vector<arma::mat>& vars, std::vector<char>& seen){
+  const int d = Z.ncol();
+  const long N = subject_id.length();
+  const int nsub = subject_to_B.size();
 
-  CharacterVector subject_names = unique(subject_id);
-  //Rcout << "inv_covariance" << std::endl;
-  NumericMatrix inv_covariance = solve_pos_def(Covariance);
-  //Rcout << as<NumericVector>(Mu) << std::endl;
-  //NumericMatrix inv_covariance = solve_pos_def(make_symmetric(make_nonsingular(Covariance)));
-  //NumericMatrix inv_covariance = solve(Covariance);
-  //return inv_covariance;
-  //Rcout << "B" << std::endl;
-  //Rcout << inv_covariance << "  |  ";
-  for(int i = 0; i < subject_names.length(); ++i){
-    //Rcout << i << std::endl;
-    //sleep(1);
-    auto it = subject_to_B.find(std::string(subject_names[i]));
-    if (it != subject_to_B.end()) {
-      String name = subject_names[i];
-      long B_position = (int)(it->second);
-      //return inv_covariance;
-      //std::cout << name << " ";
-      //Rcout << i << " " << B_position << std::endl;
-      CharacterVector subject = {name};
-      LogicalVector index = character_vector_equals(subject_id, subject);
-      //Rcout << index << std::endl;
-      //return inv_covariance;
-      //return List::create(Named("index") = index);
-      NumericMatrix Zi = row_matrix(Z, index);
-      //Rcout << index.length() << std::endl;
-      //Rcout << re.length() << std::endl;
-      //return inv_covariance;
-      NumericVector Ri = re[index];
-      //return List::create(Named("Zi") = Zi, Named("Ri") = Ri);
-      //return inv_covariance;
-      //double alpha_s = alpha[B_position];
-      //Rcout << inv_covariance;
-      NumericMatrix a = matrix_add(inv_covariance, matrix_mul_scalar(matrix_multiply(transpose(Zi), Zi), 1 / pow(sigma, 2)));
-      NumericMatrix var = solve_pos_def(a);
+  arma::mat invCov = arma::inv_sympd(as<arma::mat>(Covariance));
+  const double inv_s2 = 1.0 / (sigma * sigma);
 
-      NumericVector mui_v = Mu(B_position, _);
-      NumericMatrix mui = NumericMatrix(1, mui_v.length(), mui_v.begin());
-      NumericMatrix ri = NumericMatrix(Ri.length(), 1, Ri.begin());
-      NumericVector mu = wrap(matrix_multiply( matrix_add(matrix_multiply(mui, inv_covariance), transpose(matrix_mul_scalar(matrix_multiply(transpose(Zi), ri), 1/ pow(sigma,2)))), var));
-
-      //Rcout << mu << " | " << var(0, 0) << " ||| ";
-
-      NumericVector B_s = wrap(rmvnorm(1, mu, as<arma::mat>(var)));
-      B(B_position, _) = B_s;
-    }else{
-
-    }
+  std::vector<arma::mat> ZtZ(nsub, arma::mat(d, d, arma::fill::zeros));
+  std::vector<arma::vec> Ztr(nsub, arma::vec(d, arma::fill::zeros));
+  seen.assign(nsub, 0);
+  arma::vec z(d);
+  for(long i = 0; i < N; ++i){
+    auto it = subject_to_B.find(std::string(subject_id[i]));
+    if(it == subject_to_B.end()) continue;
+    const int s = it->second;
+    for(int c = 0; c < d; ++c) z(c) = Z(i, c);
+    ZtZ[s] += z * z.t();
+    Ztr[s] += z * re[i];
+    seen[s] = 1;
   }
-  // for(int j = 0; j < Z.ncol(); ++j){
-  //   if(var(Z(_, j)) == 0.0){
-  //     B(_, j) = B(_, j) - mean(B(_, j));
-  //   }
-  // }
-  //Rcout <<std::endl;
+
+  means.assign(nsub, arma::vec(d, arma::fill::zeros));
+  vars.assign(nsub, arma::mat(d, d, arma::fill::zeros));
+  arma::vec mu0(d);
+  for(int s = 0; s < nsub; ++s){
+    if(!seen[s]) continue;
+    arma::mat prec = invCov + ZtZ[s] * inv_s2;
+    arma::mat var = arma::inv_sympd(prec);
+    for(int c = 0; c < d; ++c) mu0(c) = Mu(s, c);
+    means[s] = var * (invCov * mu0 + Ztr[s] * inv_s2);
+    vars[s] = var;
+  }
+}
+
+NumericMatrix update_B(NumericVector re, NumericMatrix Z, CharacterVector subject_id, NumericMatrix Mu, std::unordered_map<std::string, int> subject_to_B, NumericMatrix Covariance, double sigma){
+  const int d = Z.ncol();
+  const int nsub = subject_to_B.size();
+  NumericMatrix B(nsub, d);
+
+  std::vector<arma::vec> means;
+  std::vector<arma::mat> vars;
+  std::vector<char> seen;
+  updateB_moments(re, Z, subject_id, Mu, subject_to_B, Covariance, sigma, means, vars, seen);
+
+  arma::vec zdraw(d);
+  for(int s = 0; s < nsub; ++s){
+    if(!seen[s]) continue;
+    arma::mat L = arma::chol(vars[s], "lower");
+    for(int c = 0; c < d; ++c) zdraw(c) = R::norm_rand();
+    arma::vec bs = means[s] + L * zdraw;
+    for(int c = 0; c < d; ++c) B(s, c) = bs(c);
+  }
   return B;
+}
+
+// Unit-test hook: expose the deterministic posterior moments so they can be
+// verified from R against direct solve() computations on the same inputs.
+// [[Rcpp::export]]
+List test_updateB_moments(NumericVector re, NumericMatrix Z, CharacterVector subject_id, NumericMatrix Mu, NumericMatrix Covariance, double sigma){
+  std::unordered_map<std::string, int> subject_to_B = create_subject_to_B(subject_id);
+  std::vector<arma::vec> means;
+  std::vector<arma::mat> vars;
+  std::vector<char> seen;
+  updateB_moments(re, Z, subject_id, Mu, subject_to_B, Covariance, sigma, means, vars, seen);
+
+  const int d = Z.ncol();
+  const int nsub = subject_to_B.size();
+  NumericMatrix mean_out(nsub, d);
+  List var_out(nsub);
+  for(int s = 0; s < nsub; ++s){
+    for(int c = 0; c < d; ++c) mean_out(s, c) = means[s](c);
+    var_out[s] = wrap(vars[s]);
+  }
+  CharacterVector ids(nsub);
+  for(auto& kv : subject_to_B) ids[kv.second] = kv.first;
+  return List::create(Named("mean") = mean_out, Named("vars") = var_out, Named("ids") = ids);
 }

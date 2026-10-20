@@ -312,7 +312,7 @@ void bprop(tree& x, xinfo& xi, pinfo& pi, tree::npv& goodbots, double& PBx, tree
   if(nxp==0) { //no parent, nx is the top and only node
     Pnogy=1.0;
   } else {
-    if(nxp->ntype() == 'n') { //if parent is a nog, number of nogs same at x and y
+    if(nxp->isnog()) { //if parent is a nog, number of nogs same at x and y (isnog: ntype() returns 't' for the root even when it is a nog)
       Pnogy = 1.0/nnogs;
     } else { //if parent is not a nog, y has one more nog.
       Pnogy = 1.0/(nnogs+1.0);

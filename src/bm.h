@@ -62,8 +62,7 @@ class bm{
 public:
   virtual ~bm() = default;
 
-  bm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.99, bool train = true) {     // Constructor
-    Rcout << 2123 << std::endl;
+  bm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true) {     // Constructor
     if(train){
       this->tol = tol;
       this->CDP_residual = CDP_residual;
@@ -180,13 +179,28 @@ public:
 
   void update_X_Y(NumericMatrix X, NumericVector Y){
     this->X = clone(X);
-    this->Y_original = clone(Y);
-    this->Y = clone(Y);
-    if(binary){
-      NumericVector y_ = clone(this->Y);
-      y_ = y_ * 2 - 1;
-      this->Y = clone(y_);
+    if(!binary){
+      this->Y_original = clone(Y);
+      this->Y = clone(Y);
+      return;
     }
+    // Binary models: this->Y holds the probit latent y* drawn at the end of
+    // update_all (Web Algorithm 2, Step 20). Resetting it to +/-1 coding here
+    // would discard the latent chain, so keep y* and re-initialize only rows
+    // whose observed response actually changed (imputed binary outcomes).
+    if(this->Y_original.length() != Y.length()){
+      NumericVector y_ = clone(Y);
+      y_ = y_ * 2 - 1;
+      this->Y_original = clone(Y);
+      this->Y = y_;
+      return;
+    }
+    for(int i = 0; i < Y.length(); ++i){
+      if(Y[i] != Y_original[i]){
+        this->Y[i] = 2 * Y[i] - 1;
+      }
+    }
+    this->Y_original = clone(Y);
   }
 
 
@@ -194,6 +208,16 @@ public:
   virtual void update_all(bool verbose = false) = 0;
   virtual List posterior_sampling() = 0;
   virtual NumericVector predict_fix(NumericMatrix X_test) = 0;
+
+  // Threaded-update hooks. Only the tree draws are thread-safe (pure C++ with
+  // a per-model rk RNG stream); everything touching the R API must stay on the
+  // main thread. Models without trees (bmlmm) fall through to update_all(), so
+  // prep/core/post default to no-ops and update_rest() to the full update.
+  virtual void update_tree_prep() {}
+  virtual void update_tree_core() {}
+  virtual void update_tree_post() {}
+  virtual void update_rest(bool verbose = false) { update_all(verbose); }
+  virtual void seed_tree_rng() {}
 
 
   List get_tree_training_data(){
@@ -292,7 +316,7 @@ public:
       // 4) out-of-sample subject => draw once, cache
     } else {
       if (CDP_re) {
-        NumericVector mu = predict_tau(B_tau, 1)(0, _);
+        NumericVector mu = predict_tau_stick(B_tau, 1)(0, _);
         arma::mat draw = rmvnorm(1, as<arma::vec>(mu), cov);
         Bi = wrap(draw.row(0));
       } else {
@@ -316,7 +340,7 @@ public:
       // 1) row-level cache (training or test)
       if (auto it = row_id_to_id.find(rid); it !=row_id_to_id.end())
         return tau_samples[it->second];
-      return predict_tau(tau, 1)(0, 0);
+      return predict_tau_stick(tau, 1)(0, 0);
     }else{
       return 0;
     }
@@ -549,6 +573,7 @@ protected:
 
   bool CDP_residual;
   bool CDP_re;
+  arn tn_gen;  // R-RNG-backed generator for the probit latent rtnorm draws
   NumericVector re;
   arma::vec re_arma;
 

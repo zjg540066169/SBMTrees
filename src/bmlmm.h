@@ -66,8 +66,7 @@ class bmlmm : public bm{
 public:
   ~bmlmm() override { }
 
-  bmlmm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.99, bool train = true) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train) {     // Constructor
-    Rcout << 2123 << std::endl;
+  bmlmm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train) {     // Constructor
     if(train){
       arma::mat copy_X = as_arma_mat(this->X);
       beta = update_beta(copy_X, as_arma_vec(this->Y - re - tau_samples), sigma);
@@ -182,12 +181,11 @@ public:
 
     if(binary){
       for(int i = 0; i < N; ++i){
+        double m_i = lm_pre[i] + re[i] + tau_samples[i];
         if(Y_original[i] == 0){
-          NumericVector mean_y = rtruncnorm(1, lm_pre[i] + re[i] + tau_samples[i], sigma, R_NegInf, 0);
-          Y[i] = mean_y[0];
+          Y[i] = -rtnorm(-m_i, 0., sigma, tn_gen);
         }else{
-          NumericVector mean_y = rtruncnorm(1, lm_pre[i] + re [i] + tau_samples[i], sigma, 0, R_PosInf);
-          Y[i] = mean_y[0];
+          Y[i] = rtnorm(m_i, 0., sigma, tn_gen);
         }
       }
       if(verbose)

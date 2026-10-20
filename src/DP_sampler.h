@@ -45,7 +45,7 @@ List DP_sampler(long N, List & parameters){
   if(strcmp(parameters["distribution"], "normal") == 0){ // if strings are same, strcmp return 0
     
     if(!parameters.containsElementNamed("pi")){
-      parameters["pi"] = 0.99;
+      parameters["pi"] = 0.9;
     }
     
     if(!parameters.containsElementNamed("a")){
@@ -54,6 +54,9 @@ List DP_sampler(long N, List & parameters){
     if(!parameters.containsElementNamed("b")){
       parameters["b"] = (std::pow(as<double>(parameters["pi"]), 2) / 2 / (1 - std::pow(as<double>(parameters["pi"]), 2)));
     }
+    // b as above is used for Psi below; with the rho-bar calibration the lambda prior uses b / rho_bar
+    const double b_psi = as<double>(parameters["b"]);
+    if(parameters.containsElementNamed("rho_bar")) parameters["b"] = b_psi / as<double>(parameters["rho_bar"]);
     double lambda_ = qinvgamma(0.95, as<double>(parameters["a"]), as<double>(parameters["b"]));//rinvgamma(as<double>(parameters["a"]), as<double>(parameters["b"]));//as<double>(parameters["b"]) / (as<double>(parameters["a"]) - 1);
     parameters["lambda"] = lambda_;
     
@@ -89,7 +92,7 @@ List DP_sampler(long N, List & parameters){
       }
       if(!parameters.containsElementNamed("Psi")){
         mat cv_2 = parameters["cov"];
-        double sc = (as<double>(parameters["d"]) - as<double>(parameters["p"]) - 1) / (1 + as<double>(parameters["b"]) / (as<double>(parameters["a"]) - 1));
+        double sc = (as<double>(parameters["d"]) - as<double>(parameters["p"]) - 1) / (1 + b_psi / (as<double>(parameters["a"]) - 1));
         parameters["Psi"] = wrap(cv_2 * sc);
       }
       if(!parameters.containsElementNamed("Sigma")){

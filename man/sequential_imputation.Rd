@@ -22,7 +22,7 @@ sequential_imputation(
   k = 2,
   ntrees = 200,
   reordering = TRUE,
-  pi_DP = 0.99
+  pi_DP = 0.9
 )
 }
 \arguments{
@@ -62,7 +62,7 @@ sequential_imputation(
 
 \item{reordering}{A logical value indicating whether to apply a reordering strategy for sorting covariates based on missingness. Default: \code{TRUE}.}
 
-\item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.99}.}
+\item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
 }
 \value{
 A list containing:

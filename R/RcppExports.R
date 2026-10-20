@@ -37,6 +37,14 @@ normal_loglik_tau_scalar <- function(tau, y, sigma) {
     .Call(`_SBMTrees_normal_loglik_tau_scalar`, tau, y, sigma)
 }
 
+test_dp_assign_prob_uni <- function(x, atoms, pi, sigma) {
+    .Call(`_SBMTrees_test_dp_assign_prob_uni`, x, atoms, pi, sigma)
+}
+
+test_dp_assign_prob_mv <- function(X, atoms, pi, Sigma) {
+    .Call(`_SBMTrees_test_dp_assign_prob_mv`, X, atoms, pi, Sigma)
+}
+
 DP_sampler <- function(N, parameters) {
     .Call(`_SBMTrees_DP_sampler`, N, parameters)
 }
@@ -45,16 +53,24 @@ bart_train <- function(X, Y, nburn = 100L, npost = 1000L, verbose = TRUE) {
     .Call(`_SBMTrees_bart_train`, X, Y, nburn, npost, verbose)
 }
 
-sequential_imputation_cpp <- function(X, Y, type, Z, subject_id, R, outcome_BMTrees = TRUE, binary_outcome = FALSE, nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-20, ncores = 0L, ntrees = 200L, k = 2.0, pi_CDP = 0.99, correct_prob = 0) {
+BCART_mcmc <- function(X, Y, obs_ind, binary = FALSE, nburn = 0L, npost = 3L, verbose = TRUE, CDP_residual = TRUE, seed = NULL, ntrees = 200L, pi_CDP = 0.9, k = 2.0) {
+    .Call(`_SBMTrees_BCART_mcmc`, X, Y, obs_ind, binary, nburn, npost, verbose, CDP_residual, seed, ntrees, pi_CDP, k)
+}
+
+sequential_imputation_cpp <- function(X, Y, type, Z, subject_id, R, outcome_BMTrees = TRUE, binary_outcome = FALSE, nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-20, ncores = 0L, ntrees = 200L, k = 2.0, pi_CDP = 0.9, correct_prob = 0) {
     .Call(`_SBMTrees_sequential_imputation_cpp`, X, Y, type, Z, subject_id, R, outcome_BMTrees, binary_outcome, nburn, npost, skip, verbose, CDP_residual, CDP_re, seed, tol, ncores, ntrees, k, pi_CDP, correct_prob)
 }
 
-BMTrees_mcmc <- function(X, Y, Z, subject_id, obs_ind, binary = FALSE, nburn = 0L, npost = 3L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-40, ntrees = 200L, pi_CDP = 0.99, k = 2.0) {
+BMTrees_mcmc <- function(X, Y, Z, subject_id, obs_ind, binary = FALSE, nburn = 0L, npost = 3L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-40, ntrees = 200L, pi_CDP = 0.9, k = 2.0) {
     .Call(`_SBMTrees_BMTrees_mcmc`, X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, CDP_residual, CDP_re, seed, tol, ntrees, pi_CDP, k)
 }
 
 BMLMM_mcmc <- function(X, Y, Z, subject_id, obs_ind, binary = FALSE, nburn = 0L, npost = 3L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-40) {
     .Call(`_SBMTrees_BMLMM_mcmc`, X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, CDP_residual, CDP_re, seed, tol)
+}
+
+test_updateB_moments <- function(re, Z, subject_id, Mu, Covariance, sigma) {
+    .Call(`_SBMTrees_test_updateB_moments`, re, Z, subject_id, Mu, Covariance, sigma)
 }
 
 update_Covariance <- function(B, Mu, inverse_wishart_matrix, df, N_subject) {

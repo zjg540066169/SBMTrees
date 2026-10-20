@@ -34,6 +34,11 @@
 #include "bm.h"
 #endif
 
+#ifndef BCART_MCMC_H_
+#define BCART_MCMC_H_
+#include "bcart_mcmc.h"
+#endif
+
 #ifndef UPDATE_H_
 #define UPDATE_H_
 #include <Rcpp.h>
@@ -47,6 +52,10 @@
 
 #include <vector>
 #include <ctime>
+#include <thread>
+#include <atomic>
+// rk_* implementations come from BART/randomkit.cpp, which sourceCpp (and
+// R CMD SHLIB) compiles as its own translation unit from the source tree.
 
 // #ifdef _OPENMP
 // #include <omp.h>
@@ -63,7 +72,7 @@ using namespace Rcpp;
 
 
 // [[Rcpp::export]]
-List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees = true, bool binary_outcome = false, int nburn = 0, int npost = 3, int skip = 1, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-20, int ncores = 0, int ntrees = 200, double k = 2.0, double pi_CDP = 0.99, double correct_prob = 0) {
+List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees = true, bool binary_outcome = false, int nburn = 0, int npost = 3, int skip = 1, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-20, int ncores = 0, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, double correct_prob = 0) {
   //Rcpp::Environment base("package:base");
   //Rcpp::Environment G = Rcpp::Environment::global_env();
 
@@ -131,6 +140,13 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     Rcout << std::endl;
   }
 
+  if(ncores > 1){
+    // Seed each model's rk stream from the R RNG while still serial, so the
+    // threaded tree updates are reproducible given the R seed.
+    for(size_t c = 0; c < chain_collection.size(); ++c)
+      chain_collection[c]->seed_tree_rng();
+  }
+
   Progress progr(nburn + npost, !verbose);
   for (int step = 0; step < nburn + npost; ++step){
     if (Progress::check_abort()) Rcpp::stop("Interrupted");
@@ -170,6 +186,59 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     }
 
 
+    if(ncores > 1){
+      // Threaded update: only the BART draws (pure C++, per-model rk streams)
+      // run in the worker pool; every R-API step (set_data prep, Rcpp
+      // finalize, DP/B updates, posterior recording) stays on this thread.
+      std::vector<int> todo;
+      for(int i = 0; i < p; ++i){
+        if(i == p - 1)
+          todo.push_back(i);
+        else if(sum(R(_, i + 1)) != 0 || (correct_prob > 0))
+          todo.push_back(i);
+      }
+      for(size_t j = 0; j < todo.size(); ++j)
+        chain_collection[todo[j]]->update_tree_prep();
+      {
+        int nt = std::min((int)todo.size(), ncores);
+        std::atomic<size_t> next_job(0);
+        std::atomic<bool> thread_err(false);
+        std::vector<std::thread> pool;
+        for(int t = 0; t < nt; ++t)
+          pool.emplace_back([&]{
+            size_t j;
+            while((j = next_job.fetch_add(1)) < todo.size()){
+              try {
+                chain_collection[todo[j]]->update_tree_core();
+              } catch (...) {
+                thread_err = true;
+              }
+            }
+          });
+        for(auto& th : pool) th.join();
+        if(thread_err)
+          Rcpp::stop("Error inside threaded BART update.");
+      }
+      for(size_t j = 0; j < todo.size(); ++j){
+        int i = todo[j];
+        chain_collection[i]->update_tree_post();
+        chain_collection[i]->update_rest(false);
+        if(i == p - 1){
+          if(step >= nburn){
+            List posterior_s = chain_collection[p - 1]->posterior_sampling();
+            posterior_sigma[step - nburn] = as<double>(posterior_s["sigma"]);
+            if(!outcome_BMTrees){
+              posterior_beta(step - nburn, _) = as<NumericVector>(posterior_s["beta"]);
+            }
+          }
+          if(correct_prob > 0)
+            replace = replace_column(replace, p - 1, Y_obs_ind, chain_collection[p - 1]->replace_indicator(correct_prob));
+        }else{
+          if(correct_prob > 0)
+            replace = replace_column(replace, i, Y_obs_ind, chain_collection[i]->replace_indicator(correct_prob));
+        }
+      }
+    }else{
     if(verbose)
       Rcout << "single core" << std::endl;
     for(int i = 0; i < p; ++i){
@@ -199,6 +268,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         if(correct_prob > 0)
          replace = replace_column(replace, i, Y_obs_ind, chain_collection[i]->replace_indicator(correct_prob));
       }
+    }
     }
 
     if(verbose){
@@ -247,35 +317,55 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         continue;
       }
 
+      // Missing-row subset: predictions and proposals below are evaluated
+      // only on rows with X_{i+1} missing; per-row quantities are independent,
+      // so restricting rows changes nothing statistically.
+      LogicalVector miss_mask = R(_, i + 1);
+      CharacterVector subject_id_miss = subject_id[miss_mask];
+      IntegerVector row_id_miss = seqC(0, Y.length() - 1)[miss_mask];
+      NumericMatrix Z_miss = row_matrix(Z, miss_mask);
+      int n_miss = row_id_miss.length();
+      if(n_miss == 0){
+        if(verbose)
+          Rcout << "No missing rows." << std::endl;
+        continue;
+      }
+
       if (type[i+1]){ // only for binary
-        NumericMatrix Xi = X(_, Range(0, i));                 // predictors for X_{i+1}
+        NumericMatrix Xi = row_matrix(X(_, Range(0, i)), miss_mask);  // predictors for X_{i+1}, missing rows only
         NumericVector fXi = chain_collection[i]->predict_fix(Xi);
+        int t = 0;
         for (int k = 0; k < n; ++k) if (R(k, i + 1)) {
           NumericVector zk = Z(k, _);
           prob_collection_dom_log(k, i) =
-            chain_collection[i]->predict_probability_log(X(k, i + 1), fXi[k], zk, std::string(subject_id[k]), k);
+            chain_collection[i]->predict_probability_log(X(k, i + 1), fXi[t], zk, std::string(subject_id[k]), k);
+          ++t;
         }
       }
 
       // downstream covariates: columns v = i+2,...,p-1  (model index = v-1)
       for (int v = i + 2; v < p; ++v) {
-        NumericMatrix X_pred = X(_, Range(0, v - 1));
+        NumericMatrix X_pred = row_matrix(X(_, Range(0, v - 1)), miss_mask);
         NumericVector fXv = chain_collection[v - 1]->predict_fix(X_pred);
 
+        int t = 0;
         for (int k = 0; k < n; ++k) if (R(k, i + 1)) {
           NumericVector zk = Z(k, _);
           prob_collection_dom_log(k, v - 1) =
-            chain_collection[v - 1]->predict_probability_log(X(k, v), fXv[k], zk, std::string(subject_id[k]), k);
+            chain_collection[v - 1]->predict_probability_log(X(k, v), fXv[t], zk, std::string(subject_id[k]), k);
+          ++t;
         }
       }
 
       // outcome denom (compute fY once)
       {
-        NumericVector fY = chain_collection[p - 1]->predict_fix(X);
+        NumericVector fY = chain_collection[p - 1]->predict_fix(row_matrix(X, miss_mask));
+        int t = 0;
         for (int k = 0; k < n; ++k) if (R(k, i + 1)) {
           NumericVector zk = Z(k, _);
           prob_collection_dom_log(k, p - 1) =
-            chain_collection[p - 1]->predict_probability_log(Y[k], fY[k], zk, std::string(subject_id[k]), k);
+            chain_collection[p - 1]->predict_probability_log(Y[k], fY[t], zk, std::string(subject_id[k]), k);
+          ++t;
         }
       }
 
@@ -295,23 +385,29 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       //NumericMatrix prob_collection_dom_log_expectation(n, p);
       NumericMatrix X_train = X(_, Range(0,i));
       NumericVector y_train = X(_, i + 1);
-      // sample new value
-      NumericVector new_y_train(Y.length());
-      //Rcout << 123 << std::endl;
-      //predict_sample(NumericMatrix X_test, NumericMatrix Z_test, CharacterVector subject_id_test, IntegerVector row_id_test, bool keep_re = true)
+      NumericMatrix X_train_miss = row_matrix(X_train, miss_mask);
+      // sample new values for the missing rows only; observed rows keep their
+      // current values as fillers (their rows are never evaluated downstream)
+      NumericVector new_y_train = clone(y_train);
 
-      if(type[i + 1] == 0)
-        new_y_train = chain_collection[i]->predict_sample(X_train, Z, subject_id, seqC(0, Y.length() - 1));
-      else
+      if(type[i + 1] == 0){
+        NumericVector prop_miss = chain_collection[i]->predict_sample(X_train_miss, Z_miss, subject_id_miss, row_id_miss);
+        int t = 0;
+        for(int k = 0; k < n; ++k) if(R(k, i + 1)){ new_y_train[k] = prop_miss[t]; ++t; }
+      }else{
         new_y_train = 1.0 - y_train;
+      }
       //Rcout << 123 << std::endl;
-      NumericVector fX = chain_collection[i]->predict_fix(X_train);
-      for(int j = 0; j < n; ++j){
-        if(R(j, i + 1)){
-          NumericVector zj = Z(j, _);
-          prob_collection_num_log(j,i) = chain_collection[i]->predict_probability_log(new_y_train[j], fX[j], zj, std::string(subject_id[j]), j);
+      NumericVector fX = chain_collection[i]->predict_fix(X_train_miss);
+      {
+        int t = 0;
+        for(int j = 0; j < n; ++j){
+          if(R(j, i + 1)){
+            NumericVector zj = Z(j, _);
+            prob_collection_num_log(j,i) = chain_collection[i]->predict_probability_log(new_y_train[j], fX[t], zj, std::string(subject_id[j]), j);
+            ++t;
+          }
         }
-        //prob_collection_dom_log_expectation(j,i) = chain_collection[i].predict_probability_log_expectation(new_y_train[j], y_predict_mu[j]);
       }
       for(int j = i + 2; j < p; ++j){
         if (j >= p){
@@ -326,11 +422,13 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
           NumericMatrix X_predict_2 = X(_, Range(i+2, j-1));
           X_predict = cbind(X_predict_1, new_y_train, X_predict_2);
         }
-        NumericVector fX = chain_collection[j - 1]->predict_fix(X_predict);
+        NumericVector fX = chain_collection[j - 1]->predict_fix(row_matrix(X_predict, miss_mask));
+        int t = 0;
         for(int k = 0; k < n; ++k){
           if(R(k, i + 1)){
             NumericVector zk = Z(k, _);
-            prob_collection_num_log(k, j - 1) = chain_collection[j - 1]->predict_probability_log(X(k,j), fX[k], zk, std::string(subject_id[k]),  k);
+            prob_collection_num_log(k, j - 1) = chain_collection[j - 1]->predict_probability_log(X(k,j), fX[t], zk, std::string(subject_id[k]),  k);
+            ++t;
           }
         }
       }
@@ -343,12 +441,16 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         NumericMatrix X_predict_1 = X(_, Range(0, i));
         X_predict = cbind(X_predict_1, new_y_train);
       }
-      fX = chain_collection[p - 1]->predict_fix(X_predict);
-      for(int k = 0; k < n; ++k){
-        //if(R(k, p) || replace(k, p-1)){
-        if(R(k, i + 1)){
-          NumericVector zk = Z(k, _);
-          prob_collection_num_log(k, p - 1) = chain_collection[p - 1]->predict_probability_log(Y[k], fX[k], zk, std::string(subject_id[k]),  k);
+      fX = chain_collection[p - 1]->predict_fix(row_matrix(X_predict, miss_mask));
+      {
+        int t = 0;
+        for(int k = 0; k < n; ++k){
+          //if(R(k, p) || replace(k, p-1)){
+          if(R(k, i + 1)){
+            NumericVector zk = Z(k, _);
+            prob_collection_num_log(k, p - 1) = chain_collection[p - 1]->predict_probability_log(Y[k], fX[t], zk, std::string(subject_id[k]),  k);
+            ++t;
+          }
         }
       }
 
@@ -398,15 +500,22 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     }
 
     if(outcome_is_missing){
-      NumericVector new_y_train = chain_collection[p - 1]->predict_sample(X, Z, subject_id, seqC(0, Y.length() - 1));  // this is conditional expectation E(Y|X, Z)
+      // draw from the posterior predictive for the missing-Y rows only
+      NumericMatrix X_ymiss = row_matrix(X, Y_miss_ind);
+      NumericMatrix Z_ymiss = row_matrix(Z, Y_miss_ind);
+      CharacterVector subject_id_ymiss = subject_id[Y_miss_ind];
+      IntegerVector row_id_ymiss = seqC(0, Y.length() - 1)[Y_miss_ind];
+      NumericVector new_y_miss = chain_collection[p - 1]->predict_sample(X_ymiss, Z_ymiss, subject_id_ymiss, row_id_ymiss);
 
       int missing = 0;
       int replace_n = 0;
+      int t = 0;
       for(int k = 0 ; k < n; ++k){
         if (R(k, p) == 1){
           missing++;
           replace_n++;
-          Y[k] = new_y_train[k];
+          Y[k] = new_y_miss[t];
+          ++t;
         }
       }
       double ar = replace_n / missing;
@@ -446,7 +555,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
 
 
 // [[Rcpp::export]]
-List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary = false, long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-40, long ntrees = 200, double pi_CDP = 0.99, double k = 2.0){
+List BMTrees_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVector subject_id, LogicalVector obs_ind, bool binary = false, long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-40, long ntrees = 200, double pi_CDP = 0.9, double k = 2.0){
   NumericMatrix Z_obs;
   NumericMatrix Z_test;
   NumericVector Y_obs = Y[obs_ind];
@@ -592,7 +701,7 @@ List BMLMM_mcmc(NumericMatrix X, NumericVector Y, NumericMatrix Z, CharacterVect
 
   CharacterVector subject_id_obs = subject_id[obs_ind];
   IntegerVector row_id_obs = seqC(1, Y.length())[obs_ind];
-  bmlmm model = bmlmm(clone(Y_obs), clone(X_obs), clone(Z_obs), subject_id_obs, row_id_obs, binary, CDP_residual, CDP_re, tol, 200, 2.0, 0.99, true);
+  bmlmm model = bmlmm(clone(Y_obs), clone(X_obs), clone(Z_obs), subject_id_obs, row_id_obs, binary, CDP_residual, CDP_re, tol, 200, 2.0, 0.9, true);
   NumericVector Y_test = Y[!obs_ind];
   NumericMatrix X_test = row_matrix(X, !obs_ind);
 
