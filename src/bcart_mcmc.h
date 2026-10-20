@@ -124,6 +124,7 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
     if(CDP_residual){
       NumericMatrix residual(N, 1, residual_tem.begin());
       tau["sigma"] = sigma;
+      tau["sigma_fixed"] = binary;   // binary: sigma = 1 is not a parameter; the CDP scale move and collapsed sigma draw must not run (DP_lambda.h)
       tau = update_DP_normal(residual, tau, 0, 0.5);
       tau_samples = NumericVector(as<NumericMatrix>(tau["samples"])(_, 0));
       M = tau["M"];

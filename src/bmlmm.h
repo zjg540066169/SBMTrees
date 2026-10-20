@@ -139,6 +139,7 @@ public:
       if(verbose)
         Rcout << "update DP residual" << std::endl;
       tau["sigma"] = sigma;
+      tau["sigma_fixed"] = binary;   // binary: sigma = 1 is not a parameter; the CDP scale move and collapsed sigma draw must not run (DP_lambda.h)
       tau =  update_DP_normal(residual, tau, 0, 0.5);
       tau_samples = tau["samples"];
       M = tau["M"];

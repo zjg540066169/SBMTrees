@@ -339,10 +339,14 @@ NumericMatrix make_nonsingular(NumericMatrix s){
 
 // [[Rcpp::export]]
 std::unordered_map<std::string, int> create_subject_to_B(CharacterVector subject_id){
+  // Rows of B are the subjects in order of FIRST APPEARANCE in subject_id (the same order as R's unique()). The previous
+  // Rcpp unique() hashed the string pointers, so the row order differed from one R session to the next and the columns of
+  // post_B could not be matched to subjects.
   std::unordered_map<std::string, int> subject_to_B;
-  CharacterVector unique_subject = unique(subject_id);
-  for (int i = 0 ; i < unique_subject.length(); ++i){
-    subject_to_B[std::string(unique_subject[i])] = i;
+  int next = 0;
+  for (long i = 0; i < subject_id.length(); ++i){
+    std::string s(subject_id[i]);
+    if (subject_to_B.find(s) == subject_to_B.end()) subject_to_B[s] = next++;
   }
   return subject_to_B;
 }

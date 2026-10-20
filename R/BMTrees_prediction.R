@@ -116,6 +116,11 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
   else
     model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, ntrees, pi_DP, k = k)
   #return(model)
+  # name the random-effect columns: subjects in order of first appearance in the training data (the row order of B in C++),
+  # coefficient index varying slowest (column-major layout of the n_subject x d matrix B)
+  subj <- unique(as.character(subject_id_train)); d_z <- ncol(Z)
+  cn <- paste0(rep(subj, times = d_z), "_coef", rep(seq_len(d_z), each = length(subj)))
+  for (nm in c("post_B", "post_B_tau_samples")) if (!is.null(model[[nm]]) && ncol(model[[nm]]) == length(cn)) colnames(model[[nm]]) <- cn
   return(list(post_tree_train = model$post_x_hat, post_Sigma = model$post_Sigma, post_lambda_F = model$post_lambda, post_lambda_G = model$post_B_lambda, post_B = model$post_B, post_random_effect_train = model$post_random_effect, post_sigma = model$post_sigma, post_expectation_y_train = model$post_y_expectation, post_expectation_y_test = model$post_y_expectation_test, post_predictive_y_train = model$post_y_sample, post_predictive_y_test = model$post_y_sample_test, post_eta = model$post_tau_samples, post_mu = model$post_B_tau_samples))
 }
 
@@ -238,6 +243,9 @@ BMLMM_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test,
     model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, seed, tol)
   else
     model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol)
+  subj <- unique(as.character(subject_id_train)); d_z <- ncol(Z)
+  cn <- paste0(rep(subj, times = d_z), "_coef", rep(seq_len(d_z), each = length(subj)))
+  for (nm in c("post_B", "post_B_tau_samples")) if (!is.null(model[[nm]]) && ncol(model[[nm]]) == length(cn)) colnames(model[[nm]]) <- cn
   return(list(post_beta = model$post_beta, post_lmm_train = model$post_x_hat, post_Sigma = model$post_Sigma, post_lambda_F = model$post_lambda, post_lambda_G = model$post_B_lambda, post_B = model$post_B, post_random_effect_train = model$post_random_effect, post_sigma = model$post_sigma, post_expectation_y_train = model$post_y_expectation, post_expectation_y_test = model$post_y_expectation_test, post_predictive_y_train = model$post_y_sample, post_predictive_y_test = model$post_y_sample_test, post_eta = model$post_tau_samples, post_mu = model$post_B_tau_samples))
 }
 
