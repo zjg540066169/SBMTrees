@@ -155,26 +155,18 @@ public:
     if(CDP_re){
       if(verbose)
         Rcout << "update DP random effects" << std::endl;
-      B_tau["Sigma"] = Covariance;
-      if(d == 1){
-        B_tau["sigma"] = Covariance;
-      }
-
-      B_tau = update_DP_normal(B, B_tau, 0, 0.5);
-      B_tau_samples = as<NumericMatrix>(B_tau["samples"]);
-      M_re = B_tau["M"];
-      Covariance = as<NumericMatrix>(B_tau["Sigma"]);
-
+      // unified CDP update with b integrated out, then b | rest, then Sigma | b, atoms (bm.h); then move R if both blocks are on
+      cdp_re_block(Y - tau_samples - lm_pre);
+      cdp_move_R(Y - lm_pre);
     }else{
       Covariance = update_Covariance(clone(B), clone(B_tau_samples), inverse_wishart_matrix, d + 2, n_subject);
+      cov = as<arma::mat>(Covariance);
+      if(verbose)
+        Rcout << "update B" << std::endl;
+      B = update_B(Y - tau_samples - lm_pre, z, subject_id, B_tau_samples, subject_to_B, Covariance, sigma);
     }
-    cov = as<arma::mat>(Covariance);
     if(verbose)
       Rcout << "M_re:" << M_re << "  " << "M:" << M << std::endl;
-
-    if(verbose)
-      Rcout << "update B" << std::endl;
-    B = update_B(Y - tau_samples - lm_pre, z, subject_id, B_tau_samples, subject_to_B, Covariance, sigma);
 
     if(verbose)
       Rcout << "update random effects" << std::endl;

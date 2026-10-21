@@ -103,6 +103,9 @@ public:
       NumericMatrix coe = as<NumericMatrix>(lmm["coe"]);
       inverse_wishart_matrix = as<NumericMatrix>(lmm["covariance"]);
       if(CDP_re){
+        re_row_sub = cdp_row_index(subject_id, subject_to_B);
+        re_sub_rows.assign(subject_to_B.size(), std::vector<long>());
+        for(long i = 0; i < (long)re_row_sub.size(); ++i) if(re_row_sub[i] >= 0) re_sub_rows[re_row_sub[i]].push_back(i);
         M_re = pow(n_subject, (double)(runif(1, 0, 0.5)[0]));
         B_tau = DP(List::create(Named("p") = d, Named("cov") = as<NumericMatrix>(inverse_wishart_matrix)), M_re, sqrt(n_subject), n_subject, true);
         cdp_attach(B_tau, cdp_control);
@@ -248,6 +251,44 @@ public:
     M_re = B_tau["M"];
   }
 
+
+  // Random-effects block of the unified CDP update (DP_lambda.h): steps 0s-6 with b integrated out on the partial residuals
+  // r = y - f - eta, then b | rest (update_B), then Sigma | b, atoms (cdp_scale_draw). Replaces update_DP_normal(B, B_tau) + update_B.
+  void cdp_re_block(NumericVector r){
+    B_tau["Sigma"] = Covariance;
+    B_tau = cdp_update_re(r, z, re_row_sub, (int)subject_to_B.size(), sigma, B_tau, 0, 0.5);
+    B_tau_samples = as<NumericMatrix>(B_tau["samples"]);
+    M_re = B_tau["M"];
+    Covariance = as<NumericMatrix>(B_tau["Sigma"]);
+    B = update_B(r, z, subject_id, B_tau_samples, subject_to_B, Covariance, sigma);
+    // smix_slice = 2: the scale orbit with b carried along (cdp_orbit_b; no-op and no random number otherwise), between b | rest and
+    // Sigma | b, atoms: it reads and writes b, the atoms, lambda and Sigma (DP_lambda.h, cdpfix/unify/reorbit/DERIVATION_reorbit.md);
+    // smix_slice = 3: the same, then one slice update per shape generator of Sigma with b carried along (cdpfix/unify/reshape)
+    B_tau = cdp_orbit_b(r, z, re_row_sub, (int)subject_to_B.size(), sigma, B_tau, B);
+    B_tau_samples = as<NumericMatrix>(B_tau["samples"]);
+    B_tau = cdp_scale_draw(as<arma::mat>(B), B_tau);
+    Covariance = as<NumericMatrix>(B_tau["Sigma"]);
+    cov = as<arma::mat>(Covariance);
+  }
+  // Move R (both CDP blocks on, continuous outcome; cdp_control field kres): the random-effects allocation of every subject and the
+  // residual allocations of its rows drawn jointly with e_s = b_s - eta_{C_s} carried along; y0 = y - f. Updates B, B_tau (cluster,
+  // samples), tau (cluster, samples) and tau_samples.
+  void cdp_move_R(NumericVector y0){
+    if(!(CDP_residual && CDP_re) || binary) return;
+    List P = B_tau["parameters"]; if(cdp_read_opts(P).kres <= 0) return;
+    arma::mat Bm = as<arma::mat>(B);
+    cdp_resmix X; X.sigma = sigma;
+    X.eta = as<arma::vec>(NumericVector(as<NumericMatrix>(tau["y"])(_, 0)));
+    X.lpi = arma::log(as<arma::vec>(as<NumericVector>(tau["pi"])));
+    IntegerVector kcl = clone(as<IntegerVector>(tau["cluster"])); NumericVector eta_row = clone(tau_samples);
+    int km = 0; const int mv = cdp_move_R_sweep(B_tau, Bm, y0.begin(), z, re_sub_rows, X, kcl, eta_row, &km);
+    B = wrap(Bm); B_tau_samples = as<NumericMatrix>(B_tau["samples"]);
+    tau_samples = eta_row; tau["cluster"] = kcl;
+    NumericMatrix ts(N, 1); for(long i = 0; i < N; ++i) ts(i, 0) = eta_row[i];
+    { SEXP so = tau["samples"]; Rf_setAttrib(ts, R_DimNamesSymbol, Rf_getAttrib(so, R_DimNamesSymbol)); }
+    tau["samples"] = ts;
+    tau["diag_kres_moved"] = (double)mv; tau["diag_kres_kmoved"] = (double)km;
+  }
 
   NumericVector get_tau_samples(){
     return tau_samples;
@@ -567,6 +608,8 @@ protected:
   double M_re = 0;
   double M = 0;
   double sigma = 1;
+  std::vector<int> re_row_sub;                     // training row -> row of B (subject); built in the constructor when CDP_re
+  std::vector<std::vector<long>> re_sub_rows;      // row of B -> its training rows
   List tau;
   List tau_prop;
 

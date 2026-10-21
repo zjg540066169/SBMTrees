@@ -45,23 +45,54 @@
 
 using namespace Rcpp;
 
+#ifndef CDP_DP_LAMBDA_H_
+#define CDP_DP_LAMBDA_H_
 /*
- *  Exact update of the centred DP block.
+ *  Exact update of a centred DP (CDP) block: ONE algorithm for both blocks of the model, written against the per-unit
+ *  Gaussian kernel of the block's atom.
  *
- *  Hidden atoms eta_t[h] iid N_p(0, lambda * Sigma), h = 1..H; weights w from sticks V; c = sum_h w_h eta_t[h];
- *  centred atoms eta[h] = eta_t[h] - c (so sum_h w_h eta[h] = 0);  x_i | B_i = h ~ N_p(eta[h], Sigma).
- *  For the residual block p = 1 and Sigma = sigma^2; for the random-effects block x_i = b_i and Sigma is q x q.
- *  With u_i = e_{B_i} - w (rows of U):  X = U eta_t + E, rows of E iid N_p(0, Sigma), so
- *     X | B, w, lambda, Sigma ~ MatrixNormal(0, C, Sigma),  C = I + lambda U U',
- *     eta_t | rest ~ MatrixNormal(A^{-1} U'X, A^{-1}, Sigma),  A = I/lambda + U'U,
- *     U'U = diag(n) - n w' - w n' + N w w',   U'X = S - w (1'X),   S[h,] = sum of the rows of X allocated to h.
- *  Sweep:
- *     1 allocations | centred atoms, w, Sigma
- *     2 sticks, one at a time: proposal V_h' ~ Beta(1 + n_h, M + n_{>h}); accepted with the ratio of
- *       p(X | B, w, lambda, Sigma), i.e. with the hidden atoms integrated out
- *     3 M | V
- *     4 eta_t | rest (joint draw)       5 c and centred atoms
- *     6 lambda | eta_t, Sigma           7 Sigma | rest
+ *  Model of a block (H atoms, labels h = 0..H-1):  sticks V_h ~ Beta(1, M) (h < H-1), V_{H-1} = 1, w = stick-breaking of V;
+ *  p(M) prop. to 1/M on [N^L, N^U]; hidden atoms Yt_h iid N_p(0, lambda Sigma); centred atoms eta_h = Yt_h - sum_l w_l Yt_l;
+ *  lambda ~ IG(a, b); p = 1: sigma^2 ~ IG(v/2, kv/2), p >= 2: Sigma ~ IW(d, Psi); allocations C_i ~ Cat(w).
+ *  Unit i (an observation of the residual block; a subject of the random-effects block) contributes
+ *        log p(data_i | eta) = c_i + eta' a_i - eta' A_i eta / 2                                        (kernel in the atom eta)
+ *    residual block:        A_i = Sigma^-1,  a_i = Sigma^-1 x_i,  c_i = -x_i' Sigma^-1 x_i / 2 - log|Sigma| / 2   (x_i observed)
+ *    random-effects block:  b_s latent, r_s | b_s ~ N(Z_s b_s, sigma^2 I), b_s | C_s = h ~ N(eta_h, Sigma), b_s integrated out:
+ *                           S_s = Z_s Sigma Z_s' + sigma^2 I,  A_s = Z_s' S_s^-1 Z_s,  a_s = Z_s' S_s^-1 r_s,
+ *                           c_s = -log|S_s| / 2 - r_s' S_s^-1 r_s / 2   (valid for any n_s >= 1).
+ *  One sweep (cdp_sweep; settings from cdp_control, all 0 = the plain Gibbs sampler). Tuning-free configuration (SPEC_NOTUNING.md):
+ *  cdp_control(sams = "H", mmix_slice = 1, smix_slice = 1, fast = 1, kres = 1): no count or step size except the truncation H.
+ *     0s  smix_slice: ONE slice-sampling update of log s along the orbit of the variance-preserving map T_ls (Sigma -> s^2 Sigma,
+ *         Yt -> r Yt, lambda -> lambda r^2 / s^2), allocations summed out; 1-D target log pi(T_ls x) + log|det J_ls|,
+ *         |det J| = s^{p(p+1)-2} r^{Hp} (Liu and Sabatti 2000), stepping out (width 1) and shrinkage (Neal 2003).
+ *         [old: smix random-walk proposals of sd smix_sd, kept as an option]
+ *     0m  mmix_slice: ONE slice-sampling update of log M on [log N^L, log N^U] with the sticks non-centred (u_h = (1 - V_h)^M
+ *         fixed), allocations summed out; the whole domain is the initial interval, shrinkage only (no width).
+ *         [old: mmix proposals from the prior (mmix_prior = 1) or a random walk of sd mmix_sd, kept as options]
+ *     1   allocations | atoms, w:  P(C_i = h) prop. to w_h exp(eta_h' a_i - eta_h' A_i eta_h / 2)
+ *     1b  split-merge attempts (Dahl 2003) on (C, V) with the atoms integrated out: sams_H = 1 makes H attempts per sweep
+ *         (one per component of the truncation, a state-independent count) [old: the count sams]
+ *     2   sticks one at a time (atoms integrated out);  3  M | V
+ *     5   atoms | C, w, lambda, Sigma: joint Gaussian with precision Q, Q mean = l,
+ *           Q_hg = delta_hg ((lambda Sigma)^-1 + A^(h)) - w_g A^(h) - w_h A^(g) + w_h w_g A_tot,   l_h = a^(h) - w_h a_tot
+ *           (A^(h) = sum_{C_i = h} A_i, a^(h) likewise; the atoms-integrated marginal of 1b/2 is -log|Q|/2 + l'Q^-1 l / 2 + const)
+ *     6   lambda | atoms, Sigma
+ *  then the scale draw (cdp_scale_draw, step 8): sigma^2 / Sigma | points, atoms, with the points x_i (residual block) or the
+ *  freshly drawn b_s (random-effects block: step 7, update_B, is made by the caller between the sweep and the scale draw).
+ *  The sweep is one function over the abstract unit set cdp_units. Two unit sets implement its per-unit primitives:
+ *  cdp_hunits (A_i = Sigma^-1 for every unit: the kernel is evaluated as -(x_i - eta)' Sigma^-1 (x_i - eta) / 2, the cluster
+ *  marginal factorises as A(w) (x) Sigma^-1 (cdp_loglik), the kernel cache of the allocation-summed moves applies) and
+ *  cdp_gunits (general A_i: the cluster marginal in H p dimensions, dense or by the rank-2p Woodbury form). Derivation and
+ *  checks: cdpfix/unify/notune/README.md.
+ *  Double-CDP model (both blocks): move R (cdp_move_R_sweep, count kres) draws the random-effects allocation of a subject and
+ *  the residual allocations of its rows jointly with e_s = b_s - eta_{C_s} carried along (rew/final/DERIVATION.md sec. 5).
+ *  smix_slice = 2 (cdpfix/unify/reorbit, author's decision 2026-10-20): in the random-effects block the step-0s orbit is the SAME
+ *  scale orbit but the latent b is MOVED ALONG it (b_s -> r eta_{C_s} + s (b_s - eta_{C_s}), C fixed) instead of integrated out
+ *  (cdp_orbit_b_slice below; applied by the caller after b | rest and before Sigma | b); the residual block is unchanged (= 1).
+ *  smix_slice = 3 (cdpfix/unify/reshape): = 2 plus, in the random-effects block, one slice update per sweep along each of the
+ *  p(p+1)/2 - 1 one-parameter subgroups A = exp(delta E_k) (E_k traceless symmetric) acting on the SHAPE of Sigma with b carried along
+ *  (Sigma -> A Sigma A', b_s - eta_{C_s} -> A (b_s - eta_{C_s}); hidden atoms and lambda unchanged; cdp_shape_slice below), applied
+ *  right after the scalar orbit; nothing for p = 1, so the residual block is again unchanged (= 1).
  */
 
 struct cdp_ss { arma::vec nh; arma::mat S; arma::rowvec sx; arma::mat Sinv; double lambda; double N; int p; };
@@ -149,20 +180,7 @@ inline double cdp_rho_bar(double n, double H, double L, double U){
   return s * h / 3.0 / (U - L);
 }
 
-/*
- *  SAMS split-merge move (Dahl 2003) on (B, V) | M, lambda, Sigma, hidden atoms integrated out.
- *  Target: p(B, V | M) p(X | B, w(V), lambda, Sigma) = p(B | M) q(V | B, M) L(B, w), with L from cdp_loglik.
- *  Anchors: ordered pair (i, j), i != j, uniform. B_i == B_j = c: split; S_i keeps label c, S_j goes to an empty label e.
- *  B_i != B_j: merge into label c = B_i (label B_j becomes empty). Members other than i, j are allocated sequentially in a
- *  uniformly random order with probability prop. to (subcluster size) x (conjugate Gaussian predictive that ignores the
- *  centring); the merge evaluates the probability of the actual allocation under the same rule.
- *  Weights (option wmode):  0  all sticks refreshed from q(V | B', M);  1  only the sticks h in [min(c,e), max(c,e)]
- *  (the only ones whose conditional changes) are refreshed;  2  all w_h except w_c, w_e kept, w_c + w_e = T kept and the
- *  share of c redrawn (split: u ~ Beta(1 + n'_c, 1 + n'_e); merge: u ~ Beta(1 + n'_c, 1)).
- *  Label of the new cluster on a split (option labmode):  0  uniform over the empty labels;  1  prop. to the label-dependent
- *  part of the target ratio (p(B'|M) for wmode 0/1, the w-space prior and allocation factors for wmode 2).
- *  The derivation of the acceptance ratios is in sams/derivation_sams.md.
- */
+// SAMS bookkeeping (counters; the recorder is used by the unit tests only)
 struct cdp_sams_diag { double sp = 0, sa = 0, mp = 0, ma = 0, sx = 0, mm = 0, mx = 0; };   // mx (final): merges rejected before computing lq   // split proposed / accepted, merge proposed / accepted, split impossible (no empty label)
 struct cdp_sams_rec { int dir = 0; long i = -1, j = -1; int c = -1, e = -1; std::vector<long> mem; std::vector<char> side;
   double u = NAN, lq = NAN, llab = NAN, lalpha = NAN, ll2 = NAN; int acc = 0; arma::vec V2, w2; };
@@ -423,187 +441,8 @@ inline void cdp_sams_refreshV(arma::vec& V, const arma::vec& n, double M, int lo
   }
 }
 
-// DIAGNOSTIC (outside the SAMS assignment): random-walk MH on log M with all sticks refreshed, V' ~ q(. | B, M'), B fixed.
-// Target p(M, V | B, lambda, Sigma, X); with p(B, V | M) = p(B | M) q(V | B, M) and p(M) prop. to 1/M on [Mlo, Mhi]
-// (uniform in log M) the ratio is p(B | M') L(B, w') / (p(B | M) L(B, w)); proposals outside [Mlo, Mhi] are rejected.
-inline void cdp_sams_mmove(const cdp_ss& ss, arma::vec& V, arma::vec& w, double& ll_cur, double& M, double Mlo, double Mhi, double step,
-                           const cdp_sams_ctx* cx, arma::mat* Qcur, double& nacc, double* la_out = nullptr, double* M2_out = nullptr, arma::vec* V2_out = nullptr){
-  const int H = w.n_elem;
-  const double lM2 = std::log(M) + step * R::norm_rand(), M2 = std::exp(lM2);
-  arma::vec V2 = V; cdp_sams_refreshV(V2, ss.nh, M2, 0, H - 2); arma::vec w2 = cdp_weights(V2);
-  bool ok = (M2 >= Mlo && M2 <= Mhi); for(int h = 0; h < H; ++h) if(!(w2(h) > 0.0)) ok = false;
-  arma::mat Q2; const double ll2 = ok ? cdp_loglik_fast(w2, ss, cx, &Q2) : -INFINITY;
-  const double la = ok ? (cdp_logpB(ss.nh, M2) + (H - 1) * lM2 - cdp_logpB(ss.nh, M) - (H - 1) * std::log(M) + ll2 - ll_cur) : -INFINITY;
-  if(la_out){ *la_out = la; *M2_out = M2; *V2_out = V2; }
-  if(std::isfinite(la) && std::log(R::unif_rand()) < la){ M = M2; V = V2; w = w2; ll_cur = ll2; if(Qcur) *Qcur = Q2; nacc += 1.0; }
-}
-
 inline bool cdp_sticks_from_w(const arma::vec& w, arma::vec& V);
-// one SAMS attempt; updates cluster, ss, V, w and ll_cur (= cdp_loglik_fast(w, ss)) on acceptance.
-// speed: (i) with wmode 2 a proposal whose sticks V' = w' / (suffix sums of w') leave (0, 1 - 1e-12] is rejected, as in the other
-// moves that compute sticks from weights (0m, label transpositions, Mnc), so states outside the sampler's stick range are never
-// created; (ii) on a merge (production path: member lists, no recorder) the uniforms of the random order are drawn at the same
-// point, but the member list is built and permuted only when the early rejection does not decide (same order, same decisions);
-// (iii) size and sum of the new subcluster of a split come from the allocation (same additions in the same order).
-inline void cdp_sams_attempt(const arma::mat& Xm, Rcpp::IntegerVector& cluster, cdp_ss& ss, arma::vec& V, arma::vec& w, double& ll_cur,
-                             double M, int wmode, int labmode, cdp_sams_diag& dg, cdp_sams_rec* rec = nullptr, int anchor = 0,
-                             const cdp_sams_tab* tb = nullptr, const cdp_sams_ctx* cx = nullptr, arma::mat* Qcur = nullptr,
-                             std::vector<std::vector<long>>* memb = nullptr){   // memb: optional member lists per label (kept up to date)
-  const bool sig = (cx && cx->sig);         // sig: Sigma integrated out; Qcur must hold Q of the current state
-  int* cl = cluster.begin();
-  const long N = Xm.n_rows; const int H = w.n_elem;
-  if(N < 2 || H < 2) return;
-  // Anchors. anchor 0: uniform ordered pair of observations (Dahl 2003). anchor 1: cluster-based (prob 1/2 an ordered pair of
-  // occupied clusters, one member of each; prob 1/2 a cluster of size >= 2 and an ordered pair of its members). anchor 2: the
-  // 50/50 mixture of 0 and 1. For anchor 1, 2 the pair probability depends on the state and enters the ratio through la.
-  long i = -1, j = -1; double la = 0.0;   // la = log P(i, j | proposed state) - log P(i, j | current state)
-  const double rho = (anchor == 0) ? 1.0 : (anchor == 1 ? 0.0 : 0.5);   // weight of the uniform scheme
-  double Kc = 0.0, K2c = 0.0;
-  bool unif = (anchor == 0);
-  if(anchor == 2) unif = (R::unif_rand() < 0.5);
-  if(anchor != 0){ for(int h = 0; h < H; ++h){ if(ss.nh(h) > 0.0) Kc += 1.0; if(ss.nh(h) > 1.0) K2c += 1.0; } }
-  if(unif){
-    i = (long)(R::unif_rand() * N); if(i >= N) i = N - 1;
-    j = (long)(R::unif_rand() * (N - 1)); if(j >= N - 1) j = N - 2; if(j >= i) ++j;
-  }else{
-    std::vector<int> occ, occ2;
-    for(int h = 0; h < H; ++h){ if(ss.nh(h) > 0.0) occ.push_back(h); if(ss.nh(h) > 1.0) occ2.push_back(h); }
-    auto pick = [&](int lab, long skip){ // uniform member of cluster lab, excluding observation skip
-      const long nn = (long)ss.nh(lab) - (skip >= 0 ? 1 : 0); long r = (long)(R::unif_rand() * nn); if(r >= nn) r = nn - 1;
-      if(memb){ for(long k : (*memb)[lab]){ if(k == skip) continue; if(r == 0) return k; --r; } return (long)-1; }
-      for(long k = 0; k < N; ++k){ if(cl[k] != lab || k == skip) continue; if(r == 0) return k; --r; }
-      return (long)-1; };
-    if(R::unif_rand() < 0.5){
-      if(Kc < 2){ dg.sx += 1.0; return; }
-      long a = (long)(R::unif_rand() * Kc); if(a >= Kc) a = (long)Kc - 1;
-      long b = (long)(R::unif_rand() * (Kc - 1)); if(b >= Kc - 1) b = (long)Kc - 2; if(b >= a) ++b;
-      i = pick(occ[a], -1); j = pick(occ[b], -1);
-    }else{
-      if(K2c < 1){ dg.sx += 1.0; return; }
-      long a = (long)(R::unif_rand() * K2c); if(a >= K2c) a = (long)K2c - 1;
-      i = pick(occ2[a], -1); j = pick(occ2[a], i);
-    }
-  }
-  // log P(i, j | state) for a state with Kx occupied clusters, K2x of size >= 2; same = anchors in one cluster of size na,
-  // otherwise in two clusters of sizes na, nb
-  auto lPair = [&](bool same, double Kx, double K2x, double na, double nb){
-    const double p1 = same ? 0.5 / (K2x * na * (na - 1.0)) : 0.5 / (Kx * (Kx - 1.0) * na * nb);
-    return std::log(rho / ((double)N * (double)(N - 1)) + (1.0 - rho) * p1); };
-  const int ci = cl[i], cj = cl[j];
-  const bool split = (ci == cj);
-  if(rec){ rec->i = i; rec->j = j; rec->dir = 0; }
-  std::vector<int> E;                                  // empty labels of the merged state
-  for(int h = 0; h < H; ++h) if(ss.nh(h) == 0.0 || (!split && h == cj)) E.push_back(h);
-  if(split && E.empty()){ dg.sx += 1.0; return; }
-  std::vector<long> mem; std::vector<char> side;
-  auto fill_mem = [&](){ mem.reserve((size_t)(ss.nh(ci) + (split ? 0.0 : ss.nh(cj))));
-    if(memb){ for(long k : (*memb)[ci]) if(k != i && k != j) mem.push_back(k);
-              if(!split) for(long k : (*memb)[cj]) if(k != i && k != j) mem.push_back(k); }
-    else for(long k = 0; k < N; ++k){ if(k == i || k == j) continue; const int b = cl[k]; if(b == ci || b == cj) mem.push_back(k); } };
-  // lazy (merge on the production path): the uniforms of the random order are drawn here as before, the list is built later
-  const bool lazy = (!split && !rec && memb != nullptr);
-  std::vector<double> ubuf;
-  if(lazy){
-    const long nmem = (long)(ss.nh(ci) + ss.nh(cj)) - 2;
-    if(nmem > 1){ ubuf.resize((size_t)(nmem - 1)); for(size_t q = 0; q < ubuf.size(); ++q) ubuf[q] = R::unif_rand(); }   // t = nmem-1, ..., 1
-  }else{
-    fill_mem();
-    for(long t = (long)mem.size() - 1; t > 0; --t){ long r = (long)(R::unif_rand() * (t + 1)); if(r > t) r = t; std::swap(mem[t], mem[r]); }
-    side.assign(mem.size(), 0);
-  }
-  auto merge_mem = [&](){     // builds mem in the random order fixed by ubuf (lazy) and the sides of a merge
-    if(lazy){ fill_mem(); const long nmem = (long)mem.size();
-      for(long t = nmem - 1; t > 0; --t){ long r = (long)(ubuf[(size_t)(nmem - 1 - t)] * (t + 1)); if(r > t) r = t; std::swap(mem[t], mem[r]); }
-      side.assign(mem.size(), 0); }
-    for(size_t t = 0; t < mem.size(); ++t) side[t] = (cl[mem[t]] == cj) ? 1 : 0; };
-  const int c = ci; int e = -1;
-  double lq, mc, me, u = NAN, llab = 0.0, lalpha, ll2, lu_pre = 0.0; bool have_lu = false, vok = true;
-  cdp_ss ss2 = ss; arma::vec V2 = V, w2 = w; arma::mat Q2;
-  std::vector<double> lw;
-  if(split){
-    dg.sp += 1.0;
-    arma::rowvec Se;
-    lq = cdp_sams_alloc(Xm, i, j, mem, side, sig ? cdp_sams_alloc_sinv(*cx, *Qcur, (double)N) : ss.Sinv, ss.lambda, true, tb, &me, &Se);
-    mc = ss.nh(c) - me;
-    if(wmode == 2) u = R::rbeta(1.0 + mc, 1.0 + me);
-    if(labmode == 1){
-      if(wmode == 2) cdp_sams_labw_w(ss.nh, w, c, mc, me, u, M, E, lw); else cdp_sams_labw_B(ss.nh, c, mc, me, M, E, lw);
-      llab = cdp_logsumexp(lw);                                   // log Omega
-      const double r = R::unif_rand(); double cum = 0.0; size_t k = E.size() - 1;
-      for(size_t q = 0; q < E.size(); ++q){ cum += std::exp(lw[q] - llab); if(r <= cum){ k = q; break; } }
-      e = E[k];
-    }else{
-      size_t k = (size_t)(R::unif_rand() * E.size()); if(k >= E.size()) k = E.size() - 1;
-      e = E[k]; llab = std::log((double)E.size());               // -log P(e)
-    }
-    ss2.nh(c) = mc; ss2.nh(e) = me; ss2.S.row(e) = Se; ss2.S.row(c) = ss.S.row(c) - Se;
-    double lt = 0.0;                                              // label-dependent part of the log ratio (labmode 0 only)
-    if(wmode == 2){
-      const double T = w(c) + w(e); w2(c) = T * u; w2(e) = T * (1.0 - u); vok = cdp_sticks_from_w(w2, V2);
-      if(labmode == 0) lt = cdp_logpw(w2, M) - cdp_logpw(w, M) + mc * std::log(w2(c)) + me * std::log(w2(e)) - ss.nh(c) * std::log(w(c))
-                            + R::dbeta(w(c) / T, 1.0 + ss.nh(c), 1.0, 1) - R::dbeta(u, 1.0 + mc, 1.0 + me, 1);
-    }else{
-      if(wmode == 1) cdp_sams_refreshV(V2, ss2.nh, M, std::min(c, e), std::max(c, e)); else cdp_sams_refreshV(V2, ss2.nh, M, 0, H - 2);
-      w2 = cdp_weights(V2);
-      if(labmode == 0) lt = cdp_logpB(ss2.nh, M) - cdp_logpB(ss.nh, M);
-    }
-    bool ok = vok; for(int h = 0; h < H; ++h) if(!(w2(h) > 0.0)) ok = false;
-    ll2 = ok ? cdp_loglik_fast(w2, ss2, cx, &Q2) : -INFINITY;
-    if(anchor != 0) la = lPair(false, Kc + 1.0, K2c - (ss.nh(c) > 1.0) + (mc > 1.0) + (me > 1.0), mc, me) - lPair(true, Kc, K2c, ss.nh(c), 0.0);
-    lalpha = ll2 - ll_cur - lq + llab + lt + la;
-    if(!std::isfinite(llab) || (wmode == 2 && !(u > 0.0 && u < 1.0))) lalpha = -INFINITY;
-    if(rec){ rec->ll2 = ll2; }
-  }else{
-    dg.mp += 1.0;
-    e = cj;
-    if(!lazy) merge_mem();
-    mc = ss.nh(c); me = ss.nh(e); const double m = mc + me;
-    ss2.nh(c) = m; ss2.nh(e) = 0.0; ss2.S.row(c) = ss.S.row(c) + ss.S.row(e); ss2.S.row(e).zeros();
-    double lt = 0.0;
-    if(wmode == 2){
-      const double T = w(c) + w(e); u = R::rbeta(1.0 + m, 1.0); w2(c) = T * u; w2(e) = T * (1.0 - u); vok = cdp_sticks_from_w(w2, V2);
-      const double urev = w(c) / T;
-      if(labmode == 1){ cdp_sams_labw_w(ss2.nh, w2, c, mc, me, urev, M, E, lw); llab = -cdp_logsumexp(lw); }
-      else{ llab = -std::log((double)E.size());
-        lt = cdp_logpw(w2, M) - cdp_logpw(w, M) + m * std::log(w2(c)) - mc * std::log(w(c)) - me * std::log(w(e))
-             + R::dbeta(urev, 1.0 + mc, 1.0 + me, 1) - R::dbeta(u, 1.0 + m, 1.0, 1); }
-    }else{
-      if(wmode == 1) cdp_sams_refreshV(V2, ss2.nh, M, std::min(c, e), std::max(c, e)); else cdp_sams_refreshV(V2, ss2.nh, M, 0, H - 2);
-      w2 = cdp_weights(V2);
-      if(labmode == 1){ cdp_sams_labw_B(ss2.nh, c, mc, me, M, E, lw); llab = -cdp_logsumexp(lw); }
-      else{ llab = -std::log((double)E.size()); lt = cdp_logpB(ss2.nh, M) - cdp_logpB(ss.nh, M); }
-    }
-    bool ok = vok; for(int h = 0; h < H; ++h) if(!(w2(h) > 0.0)) ok = false;
-    ll2 = ok ? cdp_loglik_fast(w2, ss2, cx, &Q2) : -INFINITY;
-    if(anchor != 0) la = lPair(true, Kc - 1.0, K2c - (mc > 1.0) - (me > 1.0) + 1.0, m, 0.0) - lPair(false, Kc, K2c, mc, me);
-    // final (change of implementation only): the reverse-split allocation log probability lq is <= 0, so
-    // lalpha = bound + lq <= bound. The uniform is drawn first and the merge is rejected without computing lq when
-    // log U >= bound: the same accept/reject decision for the same U, hence the same kernel (pairw and rgsm use the same device).
-    const bool bad = (!std::isfinite(llab) || (wmode == 2 && !(u > 0.0 && u < 1.0 && w(c) / (w(c) + w(e)) < 1.0)));   // reverse density 0
-    const double bound = ll2 - ll_cur + llab + lt + la;
-    if(bad || !std::isfinite(bound)){ lalpha = -INFINITY; lq = NAN; }
-    else{
-      if(!rec){ lu_pre = std::log(R::unif_rand()); have_lu = true; }
-      if(have_lu && lu_pre >= bound){ lalpha = -INFINITY; lq = NAN; dg.mx += 1.0; }
-      else{   // reverse-split allocation probability (no random numbers); with sig its scale comes from the proposed (merged) state
-        if(lazy) merge_mem();
-        lq = cdp_sams_alloc(Xm, i, j, mem, side, sig ? cdp_sams_alloc_sinv(*cx, Q2, (double)N) : ss.Sinv, ss.lambda, false, tb);
-        lalpha = bound + lq; }
-    }
-    if(rec){ rec->ll2 = ll2; }
-  }
-  const bool acc = have_lu ? (std::isfinite(lalpha) && lu_pre < lalpha) : (std::isfinite(lalpha) ? (std::log(R::unif_rand()) < lalpha) : false);
-  if(rec){ rec->dir = split ? 1 : 2; rec->c = c; rec->e = e; rec->mem = mem; rec->side = side; rec->u = u; rec->lq = lq; rec->llab = llab;
-           rec->lalpha = lalpha; rec->acc = acc; rec->V2 = V2; rec->w2 = w2; }
-  if(acc){
-    if(split){ cl[j] = e; for(size_t t = 0; t < mem.size(); ++t) if(side[t]) cl[mem[t]] = e; dg.sa += 1.0; }
-    else{ cl[j] = c; for(size_t t = 0; t < mem.size(); ++t) if(side[t]) cl[mem[t]] = c; dg.ma += 1.0; }
-    if(memb){ std::vector<long>& Lc = (*memb)[c]; std::vector<long>& Le = (*memb)[e]; Lc.clear(); Le.clear(); Lc.push_back(i);
-      if(split){ Le.push_back(j); for(size_t t = 0; t < mem.size(); ++t) (side[t] ? Le : Lc).push_back(mem[t]); }
-      else{ Lc.push_back(j); for(size_t t = 0; t < mem.size(); ++t) Lc.push_back(mem[t]); } }
-    ll_cur = ll2; ss = ss2; V = V2; w = w2; if(Qcur) *Qcur = Q2;
-  }
-}
+
 // CDP settings: the named list parameters$cdp of the CDP state (set by the model constructors from the cdp_control argument of
 // the R functions); a missing element means the default. No R options are read.
 inline double cdp_opt(const Rcpp::List& ctl, const char* nm, double def){
@@ -611,103 +450,15 @@ inline double cdp_opt(const Rcpp::List& ctl, const char* nm, double def){
   SEXP v = ctl[nm]; if(Rf_isNull(v)) return def; return Rcpp::as<double>(v);
 }
 
-// same as cdp_loglik, returns false instead of throwing when A is numerically not positive definite
-inline bool cdp_loglik_safe(const arma::vec& w, const cdp_ss& ss, double& out){
-  arma::mat A = arma::diagmat(ss.nh) - ss.nh * w.t() - w * ss.nh.t() + ss.N * (w * w.t());
-  A.diag() += 1.0 / ss.lambda;
-  arma::mat R;
-  if(!arma::chol(R, A)) return false;
-  arma::mat Uw = ss.S - w * ss.sx;
-  arma::mat Z = arma::solve(arma::trimatl(R.t()), Uw);
-  out = -0.5 * ss.p * 2.0 * arma::sum(arma::log(R.diag())) + 0.5 * arma::trace(ss.Sinv * (Z.t() * Z));
-  return std::isfinite(out);
-}
-
-// - sum_{h=2}^{H-1} log r_h,  r_h = sum_{l >= h} w_l (suffix sums, 1-indexed)
-inline double cdp_logpw_core(const arma::vec& w){
-  const int H = w.n_elem; double r = w(H - 1), s = 0.0;
-  for(int h = H - 2; h >= 1; --h){ r += w(h); s += std::log(r); }
-  return -s;
-}
-// log p(w | M) in coordinates (w_1, ..., w_{H-1}), up to a constant (SPEC identity iii)
-inline double cdp_logpw_M(const arma::vec& w, double M){
-  const int H = w.n_elem; if(H < 2) return 0.0;
-  return (H - 1) * std::log(M) + (M - 1.0) * std::log(w(H - 1)) + cdp_logpw_core(w);
-}
-// log int_lo^hi M^{k-1} exp(-s M) dM  (s > 0)
-inline double cdp_logIgam(double s, double k, double lo, double hi){
-  const double lg = R::lgammafn(k) - k * std::log(s);
-  const double xl = s * lo, xh = s * hi;
-  double ld;
-  if(xl > k){ const double qa = R::pgamma(xl, k, 1.0, 0, 1), qb = R::pgamma(xh, k, 1.0, 0, 1); ld = qa + std::log1p(-std::exp(qb - qa)); }
-  else      { const double pa = R::pgamma(xl, k, 1.0, 1, 1), pb = R::pgamma(xh, k, 1.0, 1, 1); ld = pb + std::log1p(-std::exp(pa - pb)); }
-  return lg + ld;
-}
-// log p(w) = log int p(M) p(w | M) dM, p(M) propto 1/M on [lo, hi], up to a constant
-inline double cdp_logpw_marg(const arma::vec& w, double lo, double hi){
-  const int H = w.n_elem; if(H < 2) return 0.0;
-  const double lwH = std::log(w(H - 1));
-  return cdp_logpw_core(w) - lwH + cdp_logIgam(-lwH, H - 1.0, lo, hi);
-}
 // sticks from weights by suffix sums; false if some V_h, h < H, is outside (0, 1 - 1e-12]
 inline bool cdp_sticks_from_w(const arma::vec& w, arma::vec& V){
   const int H = w.n_elem; V.set_size(H); V(H - 1) = 1.0; double r = w(H - 1);
   for(int h = H - 2; h >= 0; --h){ r += w(h); const double v = w(h) / r; if(!(v > 0.0) || v > 1.0 - 1e-12) return false; V(h) = v; }
   return true;
 }
-// quantile map of one stick: V ~ Beta(a, b) -> V' ~ Beta(a, b2) with F_{a,b2}(V') = F_{a,b}(V); closed form when a = 1
-inline double cdp_stick_qmap(double v, double a, double b, double b2){
-  if(a == 1.0) return -std::expm1((b / b2) * std::log1p(-v));
-  double lu = R::pbeta(v, a, b, 1, 1);
-  if(lu > -M_LN2){ lu = R::pbeta(v, a, b, 0, 1); return R::qbeta(lu, a, b2, 0, 1); }
-  return R::qbeta(lu, a, b2, 1, 1);
-}
-// log acceptance ratio of the joint (M, V) move, without the likelihood term (see derivation note):
-//   sum_h log(M'/M) + sum_{h in set} [lbeta(1+n_h, M'+t_h) - lbeta(1+n_h, M+t_h)] + sum_{h not in set} (M'-M) log(1-V_h)
-inline double cdp_Mnc_prior_lr(const arma::vec& V, const arma::vec& nh, const arma::vec& tl, const std::vector<char>& inset, double M, double Mp){
-  const int H = V.n_elem; double lr = 0.0;
-  for(int h = 0; h < H - 1; ++h){
-    lr += std::log(Mp) - std::log(M);
-    if(inset[h]) lr += R::lbeta(1.0 + nh(h), Mp + tl(h)) - R::lbeta(1.0 + nh(h), M + tl(h));
-    else lr += (Mp - M) * std::log1p(-V(h));
-  }
-  return lr;
-}
-// collapsed log lambda target on eta = log lambda: -(a + pH/2) eta - b exp(-eta) + cdp_loglik(w; lambda = exp(eta))
-inline double cdp_lam_logtarget(double eta, const arma::vec& w, cdp_ss& ss, double a, double b){
-  const double keep = ss.lambda; ss.lambda = std::exp(eta); double ll;
-  const bool ok = cdp_loglik_safe(w, ss, ll); ss.lambda = keep;
-  if(!ok) return -INFINITY;
-  return -(a + 0.5 * ss.p * w.n_elem) * eta - b * std::exp(-eta) + ll;
-}
 
 #include <chrono>
 #include <map>
-
-/*
- *  ===== final: combined exact moves for the centred DP block (agent "final") =====
- *  Every move below is off unless its R option is set; with all options unset update_DP_normal_exact is the original
- *  update draw for draw. Derivations: final/DERIVATION.md. One sweep, in order:
- *    0s cdp.smix = k      k variance-preserving scale proposals (Sigma -> s^2 Sigma, hidden atoms -> r eta~, lambda -> lambda r^2/s^2),
- *                         allocations B summed out given the hidden atoms; log s ~ N(0, cdp.smix_sd^2) (default 0.15)
- *    0m cdp.mmix = k      k random-walk proposals on log M (sd cdp.mmix_sd, default 0.7) with the sticks non-centred on the prior,
- *                         u_h = (1 - V_h)^M fixed, B summed out given the hidden atoms
- *                         (0s and 0m are exact because step 1 then redraws B from its full conditional)
- *    1  allocations (original; from the kernel cache of 0s/0m when either is on: same probabilities)
- *    1b cdp.sams = k      SAMS split-merge attempts (agent sams, src_v6; cdp.sams.w / .lab / .anchor / .sig; merges rejected early
- *                         when the bound already rejects: same decision)
- *    A  cdp.perm_adj / cdp.perm_rnd   label transpositions (agent labelM)
- *    2  sticks (original; cdp.fast = 1 evaluates the same ratio with the O(H) likelihood)
- *    3  M | V (original)
- *    B  cdp.Mnc = k       joint (M, V) moves, B fixed (agent labelM; cdp.Mnc_type / _set / _sd)
- *    C  cdp.lam = k       slice updates of log lambda, atoms integrated (agent labelM; cdp.lam_w);
- *       cdp.sig = 1       Sigma | B, w, lambda, X, atoms integrated (agent labelM)
- *    4-7 original.
- *  cdp.inner = r: r sweeps per call, SAMS attempts only in the last one; diag_ counters summed over the r sweeps.
- *  cdp.timing = 1 (diagnostic): wall time of the blocks in diag_t1..diag_t9 (microseconds).
- *  cdp.skip (testing only): bit mask 1 skip step 1 (and 0s, 0m), 2 skip step 2, 4 skip step 3 (and B), 8 skip step 6,
- *  16 skip step 7; cdp.sams.only = 1 is the same as cdp.skip = 7.
- */
 
 // cdp_loglik value by the O(H) route (Cholesky route for lambda > 1e3); false (and no throw) if A is not positive definite
 inline bool cdp_loglik_fsafe(const arma::vec& w, const cdp_ss& ss, double& out){
@@ -719,12 +470,6 @@ inline bool cdp_loglik_fsafe(const arma::vec& w, const cdp_ss& ss, double& out){
     out = -0.5 * ss.p * 2.0 * arma::sum(arma::log(R.diag())) + 0.5 * arma::trace(ss.Sinv * (Z.t() * Z));
   }else out = cdp_loglik_lowrank(w, ss);
   return std::isfinite(out);
-}
-inline double cdp_lam_logtarget_f(double eta, const arma::vec& w, cdp_ss& ss, double a, double b){
-  const double keep = ss.lambda; ss.lambda = std::exp(eta); double ll;
-  const bool ok = cdp_loglik_fsafe(w, ss, ll); ss.lambda = keep;
-  if(!ok) return -INFINITY;
-  return -(a + 0.5 * ss.p * w.n_elem) * eta - b * std::exp(-eta) + ll;
 }
 
 // ---- kernel cache for the moves that sum the allocations out given the hidden atoms (mmix, smix) and for step 1 ----
@@ -911,7 +656,10 @@ inline double cdp_smix_lprior(const arma::mat& Sigma, double lambda, const cdp_s
 }
 // (Sigma, Yt, lambda) -> (s^2 Sigma, r Yt, lambda r^2 / s^2) with log s = ls, r^2 = 1 + (1 - s^2) tr(Sigma) / S, S = sum_h w_h |Yt_h - w'Yt|^2;
 // false if r^2 <= 0 (map undefined). The map with -ls applied to the image returns the original state exactly (r -> 1/r).
-inline bool cdp_smix_map(const arma::mat& Yt, const arma::vec& w, const arma::mat& Sigma, double lambda, double ls, arma::mat& Yt2, arma::mat& Sig2, double& lam2){
+// The maps T_ls form a one-parameter group on the orbit through a state: T_ls1 (T_ls2 x) = T_{ls1 + ls2} x (tr(Sigma) + S is kept, so
+// the share s^2 tr(Sigma) / (tr(Sigma) + S) of the scale in the total variance is multiplied by e^{2 ls}; the orbit is parametrised by
+// ls < ls_max(x) = log(1 + S / tr(Sigma)) / 2, where r^2 -> 0, and ls_max(T_ls x) = ls_max(x) - ls). Checked numerically (test/unit_notune.R).
+inline bool cdp_smix_map(const arma::mat& Yt, const arma::vec& w, const arma::mat& Sigma, double lambda, double ls, arma::mat& Yt2, arma::mat& Sig2, double& lam2, double* r2out = nullptr){
   const double s2 = std::exp(2.0 * ls);
   const arma::mat eta0 = Yt.each_row() - w.t() * Yt;
   const double S = arma::accu(w.t() * (eta0 % eta0));
@@ -919,25 +667,10 @@ inline bool cdp_smix_map(const arma::mat& Yt, const arma::vec& w, const arma::ma
   const double r2 = 1.0 + (1.0 - s2) * arma::trace(Sigma) / S;
   if(!(r2 > 0.0)) return false;
   lam2 = lambda * r2 / s2; Sig2 = s2 * Sigma; Yt2 = std::sqrt(r2) * Yt;
+  if(r2out) *r2out = r2;
   return true;
 }
-// speed (batched mmix): pattern of a proposal with log-M step t from a state with log M = lM, for every possible set of accepted
-// earlier proposals of the batch (their steps add a value in [smin, smax] to log M): 1 = in range and stick map defined in every
-// case (the sequential loop draws a uniform), 0 = out of range in every case or map undefined in every case (no uniform), -1 = not
-// the same in every case. gmin = min_h log(1 - V_h), vmin = min_h V_h (h < H). The map from that state, composed with the maps
-// of the accepted proposals, is V'_h = 1 - (1 - V_h)^(M / M') because u_h = (1 - V_h)^M is kept; it is defined iff
-// (M / M') log(1 - V_h) >= log(1e-12) for all h (V'_h > 1 - 1e-12 otherwise) and V'_h > 0 (true for vmin >= 1e-290, M / M' >= Mlo / Mhi).
-// Margins of 1e-9 (relative) cover the rounding of the sequential updates.
-inline int cdp_mmix_pattern(double lM, double t, double smin, double smax, double lMlo, double lMhi, double gmin, double vmin){
-  const double eps = 1e-9, L12 = std::log(1e-12), lo = lM + smin + t, hi = lM + smax + t;
-  if(hi < lMlo - eps || lo > lMhi + eps) return 0;
-  if(!(lo >= lMlo + eps && hi <= lMhi - eps)) return -1;
-  if(!(vmin >= 1e-290)) return -1;
-  const double rmax = std::exp(lM - lo), rmin = std::exp(lM - hi);
-  if(rmax * gmin >= L12 * (1.0 - eps)) return 1;
-  if(rmin * gmin < L12 * (1.0 + eps)) return 0;
-  return -1;
-}
+
 // mmix: sticks non-centred on the prior, u_h = (1 - V_h)^M fixed: V'_h = 1 - (1 - V_h)^(M / M'); false outside (0, 1 - 1e-12]
 inline bool cdp_mmix_map(const arma::vec& V, double M, double Mp, arma::vec& Vp){
   const int H = V.n_elem; Vp.set_size(H); Vp(H - 1) = 1.0; const double ratio = M / Mp;
@@ -945,200 +678,146 @@ inline bool cdp_mmix_map(const arma::vec& V, double M, double Mp, arma::vec& Vp)
   return true;
 }
 
-// all CDP settings, read once per call of update_DP_normal_exact from the CDP state; same defaults as before
-struct cdp_opts { double sams = 0, sams_w = 2, sams_lab = 1, sams_anchor = 2, sams_sig = 0, padj = 0, prnd = 0, Mnc = 0, lam = 0, sig = 0,
-  mmix = 0, smix = 0, fast = 0, skip = 0, sams_only = 0, timing = 0, smix_sd = 0.15, mmix_sd = 0.7, Mnc_type = 1, Mnc_set = 0, Mnc_sd = 0.5,
-  lam_w = 1.0, inner = 1; };
-inline cdp_opts cdp_read_opts(const Rcpp::List& parameters){
-  Rcpp::List g; if(parameters.containsElementNamed("cdp") && !Rf_isNull(parameters["cdp"])) g = Rcpp::List(parameters["cdp"]);
-  cdp_opts o;
-  o.sams = cdp_opt(g, "sams", 0); o.sams_w = cdp_opt(g, "sams_w", 2); o.sams_lab = cdp_opt(g, "sams_lab", 1);
-  o.sams_anchor = cdp_opt(g, "sams_anchor", 2); o.sams_sig = cdp_opt(g, "sams_sig", 0);
-  o.padj = cdp_opt(g, "perm_adj", 0); o.prnd = cdp_opt(g, "perm_rnd", 0); o.Mnc = cdp_opt(g, "Mnc", 0); o.lam = cdp_opt(g, "lam", 0);
-  o.sig = cdp_opt(g, "sig", 0); o.mmix = cdp_opt(g, "mmix", 0); o.smix = cdp_opt(g, "smix", 0); o.fast = cdp_opt(g, "fast", 0);
-  o.skip = cdp_opt(g, "skip", 0); o.sams_only = cdp_opt(g, "sams_only", 0); o.timing = cdp_opt(g, "timing", 0);
-  o.smix_sd = cdp_opt(g, "smix_sd", 0.15); o.mmix_sd = cdp_opt(g, "mmix_sd", 0.7);
-  o.Mnc_type = cdp_opt(g, "Mnc_type", 1); o.Mnc_set = cdp_opt(g, "Mnc_set", 0); o.Mnc_sd = cdp_opt(g, "Mnc_sd", 0.5);
-  o.lam_w = cdp_opt(g, "lam_w", 1.0); o.inner = cdp_opt(g, "inner", 1);
-  return o;
+// ---- tuning-free updates (cdpfix/unify/SPEC_NOTUNING.md): one slice-sampling update (Neal 2003) of a 1-D coordinate per sweep ----
+// Both take the current point x0 with its log target g0 and a functor lg(x) = log target (-Inf allowed), draw the level
+// y = g0 + log U, and return the new point; neval = number of target evaluations, and the LAST evaluation was at the returned point
+// (the caller keeps whatever it computed during that evaluation). If the iteration cap is hit (never observed; it would need the
+// shrinking interval not to reach x0), x0 is returned with neval = -1 and the caller leaves the state unchanged.
+// (a) Bounded domain [lo, hi]: the whole domain is the initial interval and shrinkage alone narrows it (Neal 2003, sec. 4.1: a fixed
+//     interval that contains every slice, so no width enters). Used for log M on [log N^L, log N^U].
+template<class F> inline double cdp_slice_bounded(double lo, double hi, double x0, double g0, F& lg, int& neval, double* g_out = nullptr){
+  const double y = g0 + std::log(R::unif_rand());
+  double L = lo, R = hi; neval = 0;
+  for(int it = 0; it < 2000; ++it){
+    const double x1 = L + R::unif_rand() * (R - L); const double g1 = lg(x1); ++neval;
+    if(g1 > y){ if(g_out) *g_out = g1; return x1; }
+    if(x1 < x0) L = x1; else R = x1;
+  }
+  neval = -1; if(g_out) *g_out = g0; return x0;
 }
-// speed: the two N x H kernel caches are kept for the whole call (no reallocation per sweep)
-struct cdp_work { cdp_kern kern, k2; double mm_n = 0.0, mm_acc = 0.0; };   // mm_*: mmix proposals / acceptances in this call (batch size only)
-
-inline Rcpp::List update_DP_normal_exact_core(Rcpp::NumericMatrix X, Rcpp::List tau, double L, double U, bool allow_sams,
-                                              const cdp_opts* opt = nullptr, cdp_work* wk = nullptr){
-  using namespace Rcpp;
-  cdp_opts o_loc; if(!opt){ o_loc = cdp_read_opts(Rcpp::List(tau["parameters"])); opt = &o_loc; }
-  const cdp_opts& O = *opt;
-  cdp_work w_loc; cdp_work& WK = wk ? *wk : w_loc;
-  // SAMS (agent sams, src_v6)
-  const int sams_n = allow_sams ? (int)O.sams : 0;
-  const int sams_w = (int)O.sams_w;
-  const int sams_lab = (int)O.sams_lab;
-  const int sams_anchor = (int)O.sams_anchor;
-  const int sams_sig = (int)O.sams_sig;
-  // labelM
-  const int o_padj = (int)O.padj, o_prnd = (int)O.prnd;
-  const int o_Mnc = (int)O.Mnc;
-  const int o_lam = (int)O.lam;
-  // binary outcome: the residual scale sigma is fixed at 1 by the model (bmtrees.h sets tau["sigma_fixed"] = binary before the
-  // residual update). Then neither the scale move 0s (Sigma, atoms and lambda moved together) nor the collapsed Sigma draw of
-  // block C may run: the caller resets sigma to 1 afterwards, which would leave the atoms inconsistent with sigma.
-  const bool sigma_fixed = tau.containsElementNamed("sigma_fixed") && Rcpp::as<bool>(tau["sigma_fixed"]);
-  const bool o_sig = sigma_fixed ? false : (O.sig != 0);
-  // final
-  const int o_mmix = (int)O.mmix;
-  const int o_smix = sigma_fixed ? 0 : (int)O.smix;   // binary: no scale move (see sigma_fixed above)
-  const bool o_fast = O.fast != 0;
-  int o_skip = (int)O.skip;
-  if(O.sams_only != 0) o_skip |= 7;
-  const bool o_tim = O.timing != 0;         // diagnostic: per-block wall time (microseconds) in diag_t1..diag_t9
-  std::vector<double> tims; auto tclk = std::chrono::steady_clock::now();
-  auto tim_mark = [&](){ auto t = std::chrono::steady_clock::now(); tims.push_back(std::chrono::duration<double, std::micro>(t - tclk).count()); tclk = t; };
-  const bool any_new = (o_tim || sams_n > 0 || o_padj > 0 || o_prnd > 0 || o_Mnc > 0 || o_lam > 0 || o_sig || o_mmix > 0 || o_smix > 0 || o_skip != 0);
-
-  List parameters = tau["parameters"];
-  const bool uni = parameters.containsElementNamed("sd");
-  const long N = X.nrow();
-  const int p = as<int>(parameters["p"]);
-  double M = tau["M"];
-  double lambda = tau["lambda"];
-  double sigma = 1.0;
-  arma::mat Sigma(p, p, arma::fill::zeros);
-  if(uni){ sigma = tau["sigma"]; Sigma(0, 0) = sigma * sigma; }
-  else Sigma = as<arma::mat>(as<NumericMatrix>(tau["Sigma"]));
-  if(uni){ if(as<double>(parameters["mu"]) != 0.0) stop("exact CDP update requires mu = 0"); }
-  else { NumericVector mu0 = parameters["mu"]; for(int j = 0; j < mu0.length(); ++j) if(mu0[j] != 0.0) stop("exact CDP update requires mu = 0"); }
-
-  IntegerVector cluster = tau["cluster"];
-  int* clp = cluster.begin();
-  NumericVector pi_r = tau["pi"];
-  NumericMatrix y_r = tau["y"];
-  const int H = y_r.nrow();
-  CharacterVector p_names = rownames(y_r);
-  arma::mat Xm = as<arma::mat>(X);
-  arma::mat Yt = tau.containsElementNamed("y_raw") ? as<arma::mat>(as<NumericMatrix>(tau["y_raw"])) : as<arma::mat>(y_r);
-  arma::vec w = as<arma::vec>(pi_r);
-  arma::vec V(H);
-  if(tau.containsElementNamed("V")) V = as<arma::vec>(as<NumericVector>(tau["V"]));
-  else { double rem = 1.0; for(int h = 0; h < H - 1; ++h){ double v = (rem > 0.0) ? w(h) / rem : 0.5; if(v > 1.0 - 1e-12) v = 1.0 - 1e-12; if(v < 1e-300) v = 1e-300; V(h) = v; rem -= w(h); } V(H - 1) = 1.0; w = cdp_weights(V); }
-
-  arma::mat Sinv = arma::inv_sympd(Sigma);
-  const double Mlo = std::pow((double)N, L), Mhi = std::pow((double)N, U);
-  double d_mm_acc = 0, d_mm_dl = 0, d_pacc = 0, d_pprop = 0, d_Macc = 0, d_Mprop = 0, d_lnev = 0, d_sm_acc = 0, d_sm_dl = 0;
-
-  if(o_tim) tim_mark();
-  // 0s. variance-preserving scale move, B summed out given the hidden atoms (step 1 then redraws B):
-  //     Sigma -> s^2 Sigma, hidden atoms -> r Yt, lambda -> lambda r^2 / s^2,  r^2 = 1 + (1 - s^2) tr(Sigma) / S,
-  //     S = sum_h w_h |eta_h|^2 (centred atoms); keeps tr(Sigma) + S, the mixture's total variance. log s ~ N(0, sd^2).
-  //     log alpha = dlog p(Sigma) + dlog p(lambda) + (p(p+1) - 2) log s + dlog sum_i log sum_h w_h N_p(x_i; eta_h, Sigma).
-  const bool use_kern = (o_smix > 0 || o_mmix > 0) && H > 1 && !(o_skip & 1);
-  cdp_kern& kern = WK.kern;                        // cache for the current (Yt, Sigma); built once, replaced on an accepted smix proposal
-  double ll_kern = NAN;                            // B-summed log-likelihood at the current (Yt, Sigma, w), from the build
-  if(use_kern){ cdp_kern_build(Xm, Yt, w, Sigma, kern); ll_kern = kern.ll0; }
-  if(o_smix > 0 && use_kern){
-    const double sd = O.smix_sd;
-    cdp_smix_prior pr; pr.uni = uni; pr.a = parameters["a"]; pr.b = parameters["b"];
-    if(uni){ pr.v = parameters["v"]; pr.k = parameters["k"]; } else { pr.d = parameters["d"]; pr.Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"])); }
-    double t_cur = cdp_smix_lprior(Sigma, lambda, pr) + ll_kern; const double s0 = std::log(arma::trace(Sigma));
-    arma::mat Yt2, Sig2; double lam2; cdp_kern& k2 = WK.k2;
-    for(int r = 0; r < o_smix; ++r){
-      const double ls = sd * R::norm_rand();
-      if(!cdp_smix_map(Yt, w, Sigma, lambda, ls, Yt2, Sig2, lam2)) continue;     // map undefined: reject
-      cdp_kern_build(Xm, Yt2, w, Sig2, k2);
-      const double t_p = cdp_smix_lprior(Sig2, lam2, pr) + k2.ll0;
-      const double la = t_p - t_cur + (p * (p + 1.0) - 2.0) * ls;
-      if(std::isfinite(la) && std::log(R::unif_rand()) < la){
-        Sigma = Sig2; Yt = Yt2; lambda = lam2; t_cur = t_p; d_sm_acc += 1; std::swap(kern, k2); ll_kern = kern.ll0;
-        if(uni){ sigma = std::sqrt(Sigma(0, 0)); }
-      }
-    }
-    Sinv = arma::inv_sympd(Sigma);
-    d_sm_dl = std::fabs(std::log(arma::trace(Sigma)) - s0);
+// (b) Unbounded (or one-sided) domain: stepping out (Neal 2003, fig. 3, no limit on the number of steps) from an interval of width w
+//     placed uniformly at random around x0, then shrinkage. The slice must be bounded (the target decays at both ends). Used for the
+//     scale orbit with w = 1 (in log s); the width affects only the number of evaluations, never the invariant distribution.
+//     step_right = false restricts the domain to x <= x0 (NEGATIVE CONTROL of the Geweke test only: a state-dependent domain is not a
+//     valid kernel).
+template<class F> inline double cdp_slice_stepout(double x0, double g0, double w, F& lg, int& neval, double* g_out = nullptr, bool step_right = true){
+  const double y = g0 + std::log(R::unif_rand());
+  double L = x0 - w * R::unif_rand(), R = step_right ? L + w : x0; neval = 0;
+  for(int it = 0; it < 2000; ++it){ const double gL = lg(L); ++neval; if(!(gL > y)) break; L -= w; }
+  if(step_right) for(int it = 0; it < 2000; ++it){ const double gR = lg(R); ++neval; if(!(gR > y)) break; R += w; }
+  for(int it = 0; it < 2000; ++it){
+    const double x1 = L + R::unif_rand() * (R - L); const double g1 = lg(x1); ++neval;
+    if(g1 > y){ if(g_out) *g_out = g1; return x1; }
+    if(x1 < x0) L = x1; else R = x1;
   }
+  neval = -1; if(g_out) *g_out = g0; return x0;
+}
+// log target along the scale orbit (Liu and Sabatti 2000, generalised Gibbs along the orbit of the group T_ls; Haar measure d ls),
+// without the allocation-summed log-likelihood (added by the caller from the kernel rebuilt at Sig2):
+//   log p(Sig2) + log p(lam2) + sum_h log N_p(Yt2_h; 0, lam2 Sig2) + log|det J_ls| ,   |det J_ls| = s^{p(p+1)-2} r^{Hp}
+// for the image (Sig2, Yt2, lam2) = T_ls(Sigma, Yt, lambda) with r^2 = r2 (cdp_smix_map). Along the orbit the atom prior is
+// -(Hp/2) log r^2 + const and cancels the r^{Hp} of the Jacobian, so the net density is p(Sig2) p(lam2) s^{p(p+1)-2} L; both terms
+// are kept explicitly. jac = 0 omits the Jacobian (NEGATIVE CONTROL of the Geweke test only).
+inline double cdp_orbit_lprior(const arma::mat& Sig2, double lam2, const arma::mat& Yt2, double r2, double ls, const cdp_smix_prior& pr, int jac = 1){
+  const int H = Yt2.n_rows, p = Yt2.n_cols;
+  double ld, sg; arma::log_det(ld, sg, Sig2); if(!(sg > 0.0) || !std::isfinite(ld)) return -INFINITY;
+  const arma::mat Si2 = arma::inv_sympd(Sig2);
+  const double lp_atoms = -0.5 * H * p * std::log(lam2) - 0.5 * H * ld - 0.5 * arma::trace(Si2 * (Yt2.t() * Yt2)) / lam2;
+  const double ljac = jac ? (p * (p + 1.0) - 2.0) * ls + 0.5 * H * p * std::log(r2) : 0.0;
+  return cdp_smix_lprior(Sig2, lam2, pr) + lp_atoms + ljac;
+}
 
-  if(o_tim) tim_mark();
-  // 0. log M random walk with u_h = (1 - V_h)^M fixed and B summed out given the hidden atoms (step 1 then redraws B)
-  // speed: the same proposals, random numbers and decisions as the sequential loop
-  //   for r: M' = M exp(sd z_r); if M' out of range or map undefined: next; ll' = ...; if log U_r < ll' - ll: accept,
-  // but the likelihoods of several proposals are computed with one pass over the cache (cdp_kern_ll_multi). Random numbers are
-  // drawn in the order of the loop (z_r, then U_r if the proposal is in range and its map is defined); a proposal joins a batch
-  // only if that pattern is the same whatever the earlier proposals of the batch decide (cdp_mmix_pattern); otherwise it is
-  // settled exactly as in the loop once the decisions before it are known. After an acceptance the later proposals of the batch
-  // (already drawn, pattern valid) are evaluated again for the new state.
-  if(o_mmix > 0 && use_kern){
-    const double sd = O.mmix_sd;
-    double ll_cur = ll_kern; const double M0 = M;
-    const double lMlo = std::log(Mlo), lMhi = std::log(Mhi);
-    struct mprop { double z = 0.0, lu = 0.0; int pat = 0; };
-    std::vector<mprop> qp; qp.reserve(o_mmix);
-    std::vector<arma::vec> wps, Vps; std::vector<double> Mps, lls; std::vector<int> ids;
-    int next = 0;
-    while(next < o_mmix){
-      // batch size (computation only): about 1 / (acceptance rate so far in this call)
-      const double ahat = (WK.mm_acc + 1.0) / (WK.mm_n + 2.0);
-      const int bmax = std::max(1, std::min(o_mmix - next, (int)std::ceil(1.0 / ahat)));
-      const double lM = std::log(M);
-      double gmin = 0.0, vmin = 1.0;
-      for(int h = 0; h < H - 1; ++h){ const double g = std::log1p(-V(h)); if(g < gmin) gmin = g; if(V(h) < vmin) vmin = V(h); }
-      double smin = 0.0, smax = 0.0;
-      for(int r = next; r < (int)qp.size(); ++r) if(qp[r].pat == 1){ const double t = sd * qp[r].z; if(t < 0.0) smin += t; else smax += t; }
-      bool cut = ((int)qp.size() > next && qp.back().pat < 0);
-      while(!cut && (int)qp.size() < std::min(o_mmix, next + bmax)){
-        mprop m; m.z = R::norm_rand(); const double t = sd * m.z;
-        m.pat = cdp_mmix_pattern(lM, t, smin, smax, lMlo, lMhi, gmin, vmin);
-        if(m.pat == 1){ m.lu = std::log(R::unif_rand()); if(t < 0.0) smin += t; else smax += t; }
-        if(m.pat < 0) cut = true;
-        qp.push_back(m);
-      }
-      int end = next; while(end < (int)qp.size() && qp[end].pat >= 0) ++end;      // [next, end): pattern known
-      wps.clear(); Vps.clear(); Mps.clear(); ids.clear();
-      for(int r = next; r < end; ++r) if(qp[r].pat == 1){
-        const double Mp = M * std::exp(sd * qp[r].z); arma::vec Vp(H);
-        if(!cdp_mmix_map(V, M, Mp, Vp)) Vp.fill(NAN);                        // cannot happen (pattern 1); rejected below
-        ids.push_back(r); Mps.push_back(Mp); Vps.push_back(Vp); wps.push_back(cdp_weights(Vp)); }
-      cdp_kern_ll_multi(kern, Xm, Yt, wps, lls);
-      bool acc = false;
-      for(size_t k = 0; k < ids.size(); ++k){
-        const int r = ids[k]; WK.mm_n += 1.0;
-        if(std::isfinite(lls[k]) && qp[r].lu < lls[k] - ll_cur){ M = Mps[k]; V = Vps[k]; w = wps[k]; ll_cur = lls[k]; d_mm_acc += 1; WK.mm_acc += 1.0;
-          acc = true; next = r + 1; break; }
-      }
-      if(acc) continue;
-      next = end;
-      if(next < (int)qp.size()){                                               // a proposal whose pattern depended on the batch
-        mprop& m = qp[next];
-        const double Mp = M * std::exp(sd * m.z); arma::vec Vp(H);
-        if(Mp >= Mlo && Mp <= Mhi && cdp_mmix_map(V, M, Mp, Vp)){
-          const arma::vec wp = cdp_weights(Vp);
-          const double ll_p = cdp_kern_ll(kern, Xm, Yt, wp); WK.mm_n += 1.0;
-          if(std::isfinite(ll_p) && std::log(R::unif_rand()) < ll_p - ll_cur){ M = Mp; V = Vp; w = wp; ll_cur = ll_p; d_mm_acc += 1; WK.mm_acc += 1.0; }
-        }
-        m.pat = 0; ++next;
-      }
-    }
-    d_mm_dl = std::fabs(std::log(M) - std::log(M0));
+// =====================================================================================================================
+//  Unit sets: the per-unit kernel (A_i, a_i, c_i) behind one interface (see the note at the top of the file)
+// =====================================================================================================================
+// cluster sufficient statistics of the atoms-integrated marginal. The base part (nh, S, sx, Sinv, lambda, N, p) is what the
+// homogeneous units use (cdp_loglik); the general units add A^(h) = sum_{C_i = h} A_i, a^(h) = sum_{C_i = h} a_i, the totals
+// and (lambda Sigma)^-1.
+struct cdp_css : public cdp_ss { bool gen = false; std::vector<arma::mat> Ah; arma::mat ah; arma::mat Atot; arma::rowvec atot; arma::mat P0; };
+// one subcluster after the SAMS sequential allocation: its size and sums (homogeneous: sum of its points; general: sums of A_i, a_i)
+struct cdp_sub { double m = 0.0; arma::rowvec S; arma::mat A; arma::rowvec a; };
+// per-unit statistics of the general units at one scale Sigma: A_i (p x p), a_i (row i of a), c_i, and
+// psi_i = (-A_jj / 2 (j = k), -A_jk (j < k); a_j) so that eta' a_i - eta' A_i eta / 2 = phi(eta) . psi_i, phi(eta) = (eta_j eta_k (j <= k); eta_j)
+struct cdp_gstats { arma::mat Sigma, Sinv; double ldS = 0.0; std::vector<arma::mat> A; arma::mat a; arma::vec c; arma::mat psi; double csum = 0.0; };
+// kernel cache of the moves that sum the allocations out (0s, 0m) and of step 1, built for hidden atoms Yt and scale Sigma at
+// reference weights w0; ll0 = the allocation-summed log-likelihood at w0. Homogeneous: cdp_kern; general: the statistics at Sigma.
+struct cdp_kcache { cdp_kern k; cdp_gstats g; double ll0 = NAN; };
+
+struct cdp_units {
+  long N = 0; int p = 0; bool gen = false;
+  virtual ~cdp_units(){}
+  virtual const arma::mat& Sinv() const = 0;
+  virtual void set_Sigma(const arma::mat& Sigma) = 0;                                      // per-unit statistics at a (new) scale
+  virtual void css_build(const int* cl, int H, double lambda, cdp_css& ss) const = 0;
+  // atoms-integrated log marginal, the (C, w)-dependent part; route 0 = dense reference, 1 = O(H) route; -Inf if not positive definite
+  virtual double marg(const arma::vec& w, const cdp_css& ss, int route) const = 0;
+  virtual void css_split(cdp_css& ss, int c, int e, double mc, const cdp_sub& sub) const = 0;   // cluster c (count mc + sub.m) -> c (mc) and e (sub)
+  virtual void css_merge(cdp_css& ss, int c, int e) const = 0;                                 // cluster e merged into c
+  // SAMS sequential allocation of mem to the subclusters of the anchors a0 / a1 (draw = true: side drawn; otherwise given);
+  // returns its log probability; out: the subcluster of a1 (anchor included)
+  virtual double sams_alloc(long a0, long a1, const std::vector<long>& mem, std::vector<char>& side, double lambda, bool draw,
+                            const cdp_sams_tab* tb, cdp_sub* out) const = 0;
+  virtual void atoms_draw(const arma::vec& w, const cdp_css& ss, const arma::mat& Sigma, arma::mat& Yt) const = 0;   // step 5
+  virtual void kern_build(const arma::mat& Yt, const arma::vec& w0, const arma::mat& Sigma, cdp_kcache& k) const = 0;
+  virtual double kern_ll(const cdp_kcache& k, const arma::mat& Yt, const arma::vec& w) const = 0;   // allocation-summed log-likelihood at other weights
+  virtual void kern_ll_multi(const cdp_kcache& k, const arma::mat& Yt, const std::vector<arma::vec>& ws, std::vector<double>& out) const = 0;
+  virtual void kern_alloc(const cdp_kcache& k, const arma::mat& Yt, const arma::vec& w, Rcpp::IntegerVector& cl) const = 0;   // step 1 from the cache
+  virtual void alloc_direct(const arma::mat& eta, const arma::vec& w, Rcpp::IntegerVector& cl) const = 0;                    // step 1 without a cache
+};
+
+// ---- homogeneous units (residual block): x_i observed, A_i = Sigma^-1, a_i = Sigma^-1 x_i ----
+struct cdp_hunits : public cdp_units {
+  arma::mat X; arma::mat Si;
+  explicit cdp_hunits(const arma::mat& Xm) : X(Xm) { N = X.n_rows; p = X.n_cols; gen = false; }
+  const arma::mat& Sinv() const override { return Si; }
+  void set_Sigma(const arma::mat& Sigma) override { Si = arma::inv_sympd(Sigma); }
+  void css_build(const int* clp, int H, double lambda, cdp_css& ss) const override {
+    ss.gen = false; ss.nh = arma::vec(H, arma::fill::zeros); ss.S = arma::mat(H, p, arma::fill::zeros);
+    { double* nhp = ss.nh.memptr(); double* Sp = ss.S.memptr(); const double* xmp = X.memptr();
+      for(long i = 0; i < N; ++i){ const int b = clp[i]; nhp[b] += 1.0; for(int c = 0; c < p; ++c) Sp[b + (long)c * H] += xmp[i + (long)c * N]; } }
+    ss.sx = arma::sum(X, 0); ss.Sinv = Si; ss.lambda = lambda; ss.N = (double)N; ss.p = p;
   }
-
-  arma::rowvec cc = w.t() * Yt;
-  arma::mat eta = Yt.each_row() - cc;
-
-  if(o_tim) tim_mark();
-  // 1. allocations | centred atoms, w, Sigma (from the kernel cache when it is built: same probabilities, no exponentials)
-  if(use_kern) cdp_kern_alloc(kern, Xm, Yt, w, cluster);
-  else if(!(o_skip & 1)){
+  double marg(const arma::vec& w, const cdp_css& ss, int route) const override {
+    if(route == 0) return cdp_loglik(w, ss);
+    double out; if(!cdp_loglik_fsafe(w, ss, out)) return -INFINITY; return out;
+  }
+  void css_split(cdp_css& ss, int c, int e, double mc, const cdp_sub& sub) const override {
+    ss.nh(c) = mc; ss.nh(e) = sub.m; ss.S.row(c) -= sub.S; ss.S.row(e) = sub.S; }
+  void css_merge(cdp_css& ss, int c, int e) const override {
+    ss.nh(c) += ss.nh(e); ss.nh(e) = 0.0; ss.S.row(c) += ss.S.row(e); ss.S.row(e).zeros(); }
+  double sams_alloc(long a0, long a1, const std::vector<long>& mem, std::vector<char>& side, double lambda, bool draw,
+                    const cdp_sams_tab* tb, cdp_sub* out) const override {
+    double me = 0.0; arma::rowvec Se;
+    const double lq = cdp_sams_alloc(X, a0, a1, mem, side, Si, lambda, draw, tb, out ? &me : nullptr, out ? &Se : nullptr);
+    if(out){ out->m = me; out->S = Se; }
+    return lq;
+  }
+  // hidden atoms: Yt ~ MatrixNormal(A^{-1} U'X, A^{-1}, Sigma) (A = R'R, Z = R'^{-1} U'X from cdp_loglik)
+  void atoms_draw(const arma::vec& w, const cdp_css& ss, const arma::mat& Sigma, arma::mat& Yt) const override {
+    const int H = w.n_elem; arma::mat R, Z; cdp_loglik(w, ss, &R, &Z);
+    arma::mat G(H, p); for(int j = 0; j < p; ++j) for(int h = 0; h < H; ++h) G(h, j) = R::norm_rand();
+    arma::mat Lc = arma::chol(Sigma, "lower");
+    Yt = arma::solve(arma::trimatu(R), Z) + arma::solve(arma::trimatu(R), G) * Lc.t();
+  }
+  void kern_build(const arma::mat& Yt, const arma::vec& w0, const arma::mat& Sigma, cdp_kcache& k) const override { cdp_kern_build(X, Yt, w0, Sigma, k.k); k.ll0 = k.k.ll0; }
+  double kern_ll(const cdp_kcache& k, const arma::mat& Yt, const arma::vec& w) const override { return cdp_kern_ll(k.k, X, Yt, w); }
+  void kern_ll_multi(const cdp_kcache& k, const arma::mat& Yt, const std::vector<arma::vec>& ws, std::vector<double>& out) const override { cdp_kern_ll_multi(k.k, X, Yt, ws, out); }
+  void kern_alloc(const cdp_kcache& k, const arma::mat& Yt, const arma::vec& w, Rcpp::IntegerVector& cl) const override { cdp_kern_alloc(k.k, X, Yt, w, cl); }
+  // step 1 as in the original update: P(C_i = h) prop. to w_h N_p(x_i; eta_h, Sigma), one uniform per observation (inverse cdf)
+  void alloc_direct(const arma::mat& eta, const arma::vec& w, Rcpp::IntegerVector& cl) const override {
+    const int H = eta.n_rows; int* clp = cl.begin();
     std::vector<double> logpi(H), logd(H), prob(H);
     for(int j = 0; j < H; ++j) logpi[j] = std::log(w(j));
     arma::rowvec dif(p);
     for(long i = 0; i < N; ++i){
       double mx = -INFINITY;
       if(p == 1){
-        const double x = Xm(i, 0); const double hs = 0.5 * Sinv(0, 0);
+        const double x = X(i, 0); const double hs = 0.5 * Si(0, 0);
         for(int j = 0; j < H; ++j){ const double dd = x - eta(j, 0); logd[j] = logpi[j] - dd * dd * hs; if(logd[j] > mx) mx = logd[j]; }
       }else{
         for(int j = 0; j < H; ++j){
-          dif = Xm.row(i) - eta.row(j);
-          logd[j] = logpi[j] - 0.5 * arma::as_scalar(dif * Sinv * dif.t());
+          dif = X.row(i) - eta.row(j);
+          logd[j] = logpi[j] - 0.5 * arma::as_scalar(dif * Si * dif.t());
           if(logd[j] > mx) mx = logd[j];
         }
       }
@@ -1150,155 +829,596 @@ inline Rcpp::List update_DP_normal_exact_core(Rcpp::NumericMatrix X, Rcpp::List 
       clp[i] = sel;
     }
   }
-  cdp_ss ss; ss.nh = arma::vec(H, arma::fill::zeros); ss.S = arma::mat(H, p, arma::fill::zeros);
-  { double* nhp = ss.nh.memptr(); double* Sp = ss.S.memptr(); const double* xmp = Xm.memptr();
-    for(long i = 0; i < N; ++i){ const int b = clp[i]; nhp[b] += 1.0; for(int c = 0; c < p; ++c) Sp[b + (long)c * H] += xmp[i + (long)c * N]; } }
-  ss.sx = arma::sum(Xm, 0); ss.Sinv = Sinv; ss.lambda = lambda; ss.N = (double)N; ss.p = p;
+};
 
-  if(o_tim) tim_mark();
-  // 1b. SAMS split-merge moves on (B, V) | M, lambda, Sigma (agent sams, src_v6)
+// ---- general units (random-effects block, b integrated out) ----
+// log|P| and v' P^-1 v of a small positive-definite P by its Cholesky factor; false if P is not positive definite
+inline bool cdp_ldq(const arma::mat& P, const arma::vec& v, double& ld, double& q){
+  arma::mat R; if(!arma::chol(R, P)) return false;
+  ld = 2.0 * arma::accu(arma::log(R.diag())); const arma::vec z = arma::solve(arma::trimatl(R.t()), v); q = arma::dot(z, z); return true;
+}
+// logits L(h, i) = log w_h + phi(eta_h) . psi_i (column i = the H logits of unit i)
+inline void cdp_glogits(const arma::mat& eta, const arma::vec& w, const cdp_gstats& g, arma::mat& L){
+  const int H = eta.n_rows, p = eta.n_cols, nf = p * (p + 1) / 2 + p;
+  arma::mat Phi(H, nf);
+  for(int h = 0; h < H; ++h){ int f = 0; for(int j = 0; j < p; ++j) for(int k = j; k < p; ++k) Phi(h, f++) = eta(h, j) * eta(h, k); for(int j = 0; j < p; ++j) Phi(h, f++) = eta(h, j); }
+  L = Phi * g.psi.t();
+  for(int h = 0; h < H; ++h){ const double lw = (w(h) > 0.0) ? std::log(w(h)) : -INFINITY; L.row(h) += lw; }
+}
+// sum_i [c_i + log sum_h exp L(h, i)]
+inline double cdp_gll(const arma::mat& L, const cdp_gstats& g){
+  const int H = L.n_rows; const long N = L.n_cols; double tot = g.csum;
+  for(long i = 0; i < N; ++i){ const double* o = L.colptr(i); double mx = -INFINITY; for(int h = 0; h < H; ++h) if(o[h] > mx) mx = o[h];
+    if(!std::isfinite(mx)) return -INFINITY; double sm = 0.0; for(int h = 0; h < H; ++h) sm += std::exp(o[h] - mx); tot += mx + std::log(sm); }
+  return tot;
+}
+// C_i drawn from P(C_i = h) prop. to exp L(h, i), units in order, one uniform each (inverse cdf, as step 1 of the homogeneous units)
+inline void cdp_galloc(const arma::mat& L, int* cl){
+  const int H = L.n_rows; const long N = L.n_cols; std::vector<double> prob(H);
+  for(long i = 0; i < N; ++i){ const double* o = L.colptr(i); double mx = -INFINITY; for(int h = 0; h < H; ++h) if(o[h] > mx) mx = o[h];
+    double sm = 0.0; for(int h = 0; h < H; ++h){ prob[h] = std::exp(o[h] - mx); sm += prob[h]; }
+    const double u = R::unif_rand() * sm; int sel = H - 1; double cum = 0.0;
+    for(int h = 0; h < H; ++h){ cum += prob[h]; if(u <= cum){ sel = h; break; } }
+    cl[i] = sel; }
+}
+// precision Q (H p x H p) and linear term l (H p) of the atoms given the allocations (atom block h at rows h p .. h p + p - 1)
+inline void cdp_gQl(const arma::vec& w, const cdp_css& ss, arma::mat& Q, arma::vec& l){
+  const int H = w.n_elem, p = ss.p;
+  Q.zeros(H * p, H * p); l.zeros(H * p);
+  for(int h = 0; h < H; ++h){
+    l.subvec(h * p, h * p + p - 1) = ss.ah.row(h).t() - w(h) * ss.atot.t();
+    for(int g = 0; g < H; ++g){
+      arma::mat blk = (w(h) * w(g)) * ss.Atot - w(g) * ss.Ah[h] - w(h) * ss.Ah[g];
+      if(g == h) blk += ss.P0 + ss.Ah[h];
+      Q.submat(h * p, g * p, h * p + p - 1, g * p + p - 1) = blk;
+    }
+  }
+  Q = 0.5 * (Q + Q.t());
+}
+// -log|Q| / 2 + l' Q^-1 l / 2, dense (Rout, yout: Q = R'R, y = R'^{-1} l, for the atom draw)
+inline double cdp_gmarg_dense(const arma::vec& w, const cdp_css& ss, arma::mat* Rout = nullptr, arma::vec* yout = nullptr){
+  arma::mat Q, R; arma::vec l; cdp_gQl(w, ss, Q, l);
+  if(!arma::chol(R, Q)) return -INFINITY;
+  const arma::vec y = arma::solve(arma::trimatl(R.t()), l);
+  if(Rout) *Rout = R;
+  if(yout) *yout = y;
+  const double out = -arma::accu(arma::log(R.diag())) + 0.5 * arma::dot(y, y);
+  return std::isfinite(out) ? out : -INFINITY;
+}
+// the same value in O(H p^3): Q = D + W C W' with D = blockdiag(P0 + A^(h)), W = [E F], E = stack of A^(h), F = w (x) I_p,
+// C = [[0, -I], [-I, A_tot]], C^-1 = [[-A_tot, -I], [-I, 0]], |C| = (-1)^p:  log|Q| = log|D| + log|G|, G = C^-1 + W' D^-1 W,
+// l' Q^-1 l = l' D^-1 l - y' G^-1 y, y = W' D^-1 l. G is formed without cancellation: A^(h) D_h^-1 - I = -P0 D_h^-1.
+inline double cdp_gmarg_lowrank(const arma::vec& w, const cdp_css& ss){
+  const int H = w.n_elem, p = ss.p;
+  double ldD = 0.0, lDl = 0.0;
+  arma::mat EDE(p, p, arma::fill::zeros), EDF(p, p, arma::fill::zeros), FDF(p, p, arma::fill::zeros), Dinv(p, p), R;
+  arma::vec yE(p, arma::fill::zeros), yF(p, arma::fill::zeros), lh(p), Dl(p);
+  for(int h = 0; h < H; ++h){
+    const arma::mat D = ss.P0 + ss.Ah[h];
+    if(!arma::chol(R, D)) return -INFINITY;
+    ldD += 2.0 * arma::accu(arma::log(R.diag()));
+    Dinv = arma::inv_sympd(D);
+    lh = ss.ah.row(h).t() - w(h) * ss.atot.t(); Dl = Dinv * lh; lDl += arma::dot(lh, Dl);
+    EDE -= ss.Ah[h] * (Dinv * ss.P0); EDF -= w(h) * (ss.P0 * Dinv); FDF += (w(h) * w(h)) * Dinv;
+    yE += ss.Ah[h] * Dl; yF += w(h) * Dl;
+  }
+  arma::mat G(2 * p, 2 * p);
+  G.submat(0, 0, p - 1, p - 1) = 0.5 * (EDE + EDE.t()); G.submat(0, p, p - 1, 2 * p - 1) = EDF; G.submat(p, 0, 2 * p - 1, p - 1) = EDF.t(); G.submat(p, p, 2 * p - 1, 2 * p - 1) = FDF;
+  arma::vec y(2 * p); y.subvec(0, p - 1) = yE; y.subvec(p, 2 * p - 1) = yF;
+  double ldG, sg; arma::log_det(ldG, sg, G);
+  if(!std::isfinite(ldG) || sg != ((p % 2) ? -1.0 : 1.0)) return -INFINITY;
+  arma::vec Gy; if(!arma::solve(Gy, G, y)) return -INFINITY;
+  const double out = -0.5 * (ldD + ldG) + 0.5 * (lDl - arma::dot(y, Gy));
+  return std::isfinite(out) ? out : -INFINITY;
+}
+
+struct cdp_gunits : public cdp_units {
+  // raw per-unit data: n_s rows, G_s = Z_s' Z_s (p x p, column-major at G[s p^2]), h_s = Z_s' r_s, rr_s = r_s' r_s; the residual scale sigma
+  int ns = 0; std::vector<double> G, h, rr, nrow; double sigma = 1.0;
+  cdp_gstats S;   // statistics at the current Sigma
+  void init(const double* r, const Rcpp::NumericMatrix& Z, const std::vector<int>& row_sub, int nsub, double sig){
+    p = Z.ncol(); ns = nsub; N = nsub; sigma = sig; gen = true;
+    G.assign((size_t)ns * p * p, 0.0); h.assign((size_t)ns * p, 0.0); rr.assign(ns, 0.0); nrow.assign(ns, 0.0);
+    const long nr = Z.nrow(); const double* zp = &Z(0, 0);
+    for(long i = 0; i < nr; ++i){
+      const int s = row_sub[i]; if(s < 0) continue;
+      nrow[s] += 1.0; rr[s] += r[i] * r[i];
+      double* Gs = &G[(size_t)s * p * p]; double* hs = &h[(size_t)s * p];
+      for(int j = 0; j < p; ++j){ const double zj = zp[i + j * nr]; hs[j] += zj * r[i]; for(int k = 0; k < p; ++k) Gs[j + k * p] += zj * zp[i + k * nr]; }
+    }
+  }
+  const arma::mat& Sinv() const override { return S.Sinv; }
+  // A_s = P_s V_s Sigma^-1, a_s = Sigma^-1 V_s g_s with P_s = G_s / sigma^2, g_s = h_s / sigma^2, V_s = (Sigma^-1 + P_s)^-1 (Woodbury);
+  // c_s = -[n_s log sigma^2 + log|Sigma| - log|V_s|] / 2 - [r_s'r_s / sigma^2 - g_s' V_s g_s] / 2  (= -log|S_s|/2 - r_s'S_s^-1 r_s/2).
+  // A unit without rows has A = 0, a = 0, c = 0 (its allocation follows the weights alone).
+  virtual void stats(const arma::mat& Sigma, cdp_gstats& g) const {   // virtual: the unit tests derive a unit set with A_i = Sigma^-1 from observed points
+    const int nf = p * (p + 1) / 2 + p; double sg;
+    g.Sigma = Sigma; g.Sinv = arma::inv_sympd(Sigma); arma::log_det(g.ldS, sg, Sigma);
+    g.A.assign(ns, arma::mat(p, p, arma::fill::zeros)); g.a.zeros(ns, p); g.c.zeros(ns); g.psi.zeros(ns, nf); g.csum = 0.0;
+    const double is2 = 1.0 / (sigma * sigma), ls2 = std::log(sigma * sigma);
+    arma::mat P(p, p), V, A; arma::vec gv(p), a;
+    for(int s = 0; s < ns; ++s){
+      if(nrow[s] == 0.0) continue;
+      const double* Gs = &G[(size_t)s * p * p]; const double* hs = &h[(size_t)s * p];
+      for(int j = 0; j < p; ++j){ gv(j) = hs[j] * is2; for(int k = 0; k < p; ++k) P(j, k) = Gs[j + k * p] * is2; }
+      V = arma::inv_sympd(g.Sinv + P); A = P * V * g.Sinv; A = 0.5 * (A + A.t()); a = g.Sinv * (V * gv);
+      double ldV; arma::log_det(ldV, sg, V);
+      g.A[s] = A; g.a.row(s) = a.t();
+      g.c(s) = -0.5 * (nrow[s] * ls2 + g.ldS - ldV) - 0.5 * (rr[s] * is2 - arma::dot(gv, V * gv));
+      int f = 0; for(int j = 0; j < p; ++j) for(int k = j; k < p; ++k) g.psi(s, f++) = (j == k) ? -0.5 * A(j, j) : -A(j, k);
+      for(int j = 0; j < p; ++j) g.psi(s, f++) = a(j);
+    }
+    g.csum = arma::accu(g.c);
+  }
+  void set_Sigma(const arma::mat& Sigma) override { stats(Sigma, S); }
+  void css_build(const int* clp, int H, double lambda, cdp_css& ss) const override {
+    ss.gen = true; ss.nh = arma::vec(H, arma::fill::zeros); ss.Ah.assign(H, arma::mat(p, p, arma::fill::zeros)); ss.ah.zeros(H, p);
+    for(long i = 0; i < N; ++i){ const int b = clp[i]; ss.nh(b) += 1.0; ss.Ah[b] += S.A[i]; ss.ah.row(b) += S.a.row(i); }
+    ss.Atot.zeros(p, p); ss.atot.zeros(p); for(int h2 = 0; h2 < H; ++h2){ ss.Atot += ss.Ah[h2]; ss.atot += ss.ah.row(h2); }
+    ss.P0 = S.Sinv / lambda; ss.Sinv = S.Sinv; ss.lambda = lambda; ss.N = (double)N; ss.p = p;
+    ss.S.zeros(H, p); ss.sx.zeros(p);
+  }
+  double marg(const arma::vec& w, const cdp_css& ss, int route) const override {
+    if(route == 0 || ss.lambda > 1e3) return cdp_gmarg_dense(w, ss);
+    return cdp_gmarg_lowrank(w, ss);
+  }
+  void css_split(cdp_css& ss, int c, int e, double mc, const cdp_sub& sub) const override {
+    ss.nh(c) = mc; ss.nh(e) = sub.m; ss.Ah[c] -= sub.A; ss.Ah[e] = sub.A; ss.ah.row(c) -= sub.a; ss.ah.row(e) = sub.a; }
+  void css_merge(cdp_css& ss, int c, int e) const override {
+    ss.nh(c) += ss.nh(e); ss.nh(e) = 0.0; ss.Ah[c] += ss.Ah[e]; ss.Ah[e].zeros(); ss.ah.row(c) += ss.ah.row(e); ss.ah.row(e).zeros(); }
+  // sequential allocation with the conjugate predictive of each subcluster (prior N(0, lambda Sigma), centring ignored):
+  // a subcluster with sums (Lam = sum A, ell = sum a) has atom posterior N(P^-1 ell, P^-1), P = (lambda Sigma)^-1 + Lam, and
+  //   log p(unit j | subcluster) = log|P|/2 - log|P + A_j|/2 + (ell + a_j)'(P + A_j)^-1 (ell + a_j)/2 - ell' P^-1 ell / 2  (+ c_j, common to both sides);
+  // P(side 1) = m_1 pred_1 / (m_0 pred_0 + m_1 pred_1). Same sequence of uniforms and the same accumulation of the log probability
+  // as cdp_sams_alloc (homogeneous units), to which this reduces when A_j = Sigma^-1.
+  double sams_alloc(long a0, long a1, const std::vector<long>& mem, std::vector<char>& side, double lambda, bool draw,
+                    const cdp_sams_tab* tb, cdp_sub* out) const override {
+    (void)tb;
+    const arma::mat P0 = S.Sinv / lambda;
+    double m[2] = {1.0, 1.0}, ld[2], q[2]; arma::mat sA[2]; arma::vec sa[2];
+    const long anc[2] = {a0, a1};
+    for(int g = 0; g < 2; ++g){ sA[g] = S.A[anc[g]]; sa[g] = S.a.row(anc[g]).t(); if(!cdp_ldq(P0 + sA[g], sa[g], ld[g], q[g])) return -INFINITY; }
+    double lq = 0.0, lprod = 1.0; int nprod = 0; char* sdp = side.data(); const size_t nm = mem.size();
+    auto take = [&](size_t t, double gg) -> int {
+      const double ag = std::fabs(gg), ex = std::exp(-ag), opx = 1.0 + ex;
+      if(draw) sdp[t] = (R::unif_rand() < ((gg >= 0.0) ? 1.0 / opx : ex / opx)) ? 1 : 0;
+      const int sd = sdp[t];
+      if((gg >= 0.0) != (sd == 1)) lq -= ag;
+      lprod *= opx; if(++nprod == 512){ lq -= std::log(lprod); lprod = 1.0; nprod = 0; }
+      return sd; };
+    arma::mat An[2]; arma::vec vn[2]; double ldn[2], qn[2], lp[2];
+    for(size_t t = 0; t < nm; ++t){
+      const long j = mem[t];
+      for(int g = 0; g < 2; ++g){
+        An[g] = sA[g] + S.A[j]; vn[g] = sa[g] + S.a.row(j).t();
+        if(!cdp_ldq(P0 + An[g], vn[g], ldn[g], qn[g])) return -INFINITY;
+        lp[g] = std::log(m[g]) + 0.5 * (ld[g] - ldn[g]) + 0.5 * (qn[g] - q[g]);
+      }
+      const int sd = take(t, lp[1] - lp[0]);
+      m[sd] += 1.0; sA[sd] = An[sd]; sa[sd] = vn[sd]; ld[sd] = ldn[sd]; q[sd] = qn[sd];
+    }
+    if(out){ out->m = m[1]; out->A = sA[1]; out->a = sa[1].t(); }
+    lq -= std::log(lprod);
+    return lq;
+  }
+  // hidden atoms: theta = R^{-1} (R'^{-1} l + z), Q = R'R, z ~ N(0, I_{Hp}), atom h at theta[h p .. h p + p - 1]
+  void atoms_draw(const arma::vec& w, const cdp_css& ss, const arma::mat& Sigma, arma::mat& Yt) const override {
+    (void)Sigma; const int H = w.n_elem; arma::mat R; arma::vec y;
+    if(!std::isfinite(cdp_gmarg_dense(w, ss, &R, &y))) Rcpp::stop("CDP atoms: the atom precision is not positive definite");
+    arma::vec z(H * p); for(int k = 0; k < H * p; ++k) z(k) = R::norm_rand();
+    const arma::vec th = arma::solve(arma::trimatu(R), y + z);
+    Yt.set_size(H, p); for(int h2 = 0; h2 < H; ++h2) for(int j = 0; j < p; ++j) Yt(h2, j) = th(h2 * p + j);
+  }
+  void kern_build(const arma::mat& Yt, const arma::vec& w0, const arma::mat& Sigma, cdp_kcache& k) const override {
+    stats(Sigma, k.g); const arma::mat eta = Yt.each_row() - w0.t() * Yt; arma::mat L; cdp_glogits(eta, w0, k.g, L); k.ll0 = cdp_gll(L, k.g); }
+  double kern_ll(const cdp_kcache& k, const arma::mat& Yt, const arma::vec& w) const override {
+    const arma::mat eta = Yt.each_row() - w.t() * Yt; arma::mat L; cdp_glogits(eta, w, k.g, L); return cdp_gll(L, k.g); }
+  void kern_ll_multi(const cdp_kcache& k, const arma::mat& Yt, const std::vector<arma::vec>& ws, std::vector<double>& out) const override {
+    out.assign(ws.size(), -INFINITY); for(size_t j = 0; j < ws.size(); ++j) out[j] = kern_ll(k, Yt, ws[j]); }
+  void kern_alloc(const cdp_kcache& k, const arma::mat& Yt, const arma::vec& w, Rcpp::IntegerVector& cl) const override {
+    const arma::mat eta = Yt.each_row() - w.t() * Yt; arma::mat L; cdp_glogits(eta, w, k.g, L); cdp_galloc(L, cl.begin()); }
+  void alloc_direct(const arma::mat& eta, const arma::vec& w, Rcpp::IntegerVector& cl) const override {
+    arma::mat L; cdp_glogits(eta, w, S, L); cdp_galloc(L, cl.begin()); }
+};
+
+/*
+ *  SAMS split-merge move (Dahl 2003) on (C, V) | M, lambda, Sigma, hidden atoms integrated out, for any unit set.
+ *  Target: p(C, V | M) m(C, w(V)) = p(C | M) q(V | C, M) m(C, w), m from cdp_units::marg.
+ *  Anchors: ordered pair (i, j), i != j. C_i == C_j = c: split; S_i keeps label c, S_j goes to an empty label e.
+ *  C_i != C_j: merge into label c = C_i (label C_j becomes empty). Members other than i, j are allocated sequentially in a
+ *  uniformly random order with probability prop. to (subcluster size) x (conjugate predictive of the unit under the subcluster's
+ *  atom posterior, centring ignored; cdp_units::sams_alloc); the merge evaluates the probability of the actual allocation.
+ *  Weights (wmode 2, the package setting): all w_h except w_c, w_e kept, w_c + w_e = T kept and the share of c redrawn
+ *  (split: u ~ Beta(1 + n'_c, 1 + n'_e); merge: u ~ Beta(1 + n'_c, 1)). Label of the new cluster (labmode 1): proportional to
+ *  the label-dependent part of the target ratio (cdp_sams_labw_w). Anchor scheme: anchor 0 uniform pair, 1 cluster based,
+ *  2 the 50/50 mixture (the pair probability enters the ratio). Derivation: cdpfix/sams/derivation_sams.md; the merge is
+ *  rejected before its reverse allocation is evaluated when the bound already rejects (same decision, cdpfix/final sec. 5).
+ */
+inline void cdp_sams_attempt(const cdp_units& U, Rcpp::IntegerVector& cluster, cdp_css& ss, arma::vec& V, arma::vec& w, double& ll_cur,
+                             double M, int wmode, int labmode, cdp_sams_diag& dg, cdp_sams_rec* rec = nullptr, int anchor = 0,
+                             const cdp_sams_tab* tb = nullptr, std::vector<std::vector<long>>* memb = nullptr){
+  int* cl = cluster.begin();
+  const long N = U.N; const int H = w.n_elem;
+  if(N < 2 || H < 2) return;
+  long i = -1, j = -1; double la = 0.0;   // la = log P(i, j | proposed state) - log P(i, j | current state)
+  const double rho = (anchor == 0) ? 1.0 : (anchor == 1 ? 0.0 : 0.5);   // weight of the uniform scheme
+  double Kc = 0.0, K2c = 0.0;
+  bool unif = (anchor == 0);
+  if(anchor == 2) unif = (R::unif_rand() < 0.5);
+  if(anchor != 0){ for(int h = 0; h < H; ++h){ if(ss.nh(h) > 0.0) Kc += 1.0; if(ss.nh(h) > 1.0) K2c += 1.0; } }
+  if(unif){
+    i = (long)(R::unif_rand() * N); if(i >= N) i = N - 1;
+    j = (long)(R::unif_rand() * (N - 1)); if(j >= N - 1) j = N - 2; if(j >= i) ++j;
+  }else{
+    std::vector<int> occ, occ2;
+    for(int h = 0; h < H; ++h){ if(ss.nh(h) > 0.0) occ.push_back(h); if(ss.nh(h) > 1.0) occ2.push_back(h); }
+    auto pick = [&](int lab, long skip){ // uniform member of cluster lab, excluding unit skip
+      const long nn = (long)ss.nh(lab) - (skip >= 0 ? 1 : 0); long r = (long)(R::unif_rand() * nn); if(r >= nn) r = nn - 1;
+      if(memb){ for(long k : (*memb)[lab]){ if(k == skip) continue; if(r == 0) return k; --r; } return (long)-1; }
+      for(long k = 0; k < N; ++k){ if(cl[k] != lab || k == skip) continue; if(r == 0) return k; --r; }
+      return (long)-1; };
+    if(R::unif_rand() < 0.5){
+      if(Kc < 2){ dg.sx += 1.0; return; }
+      long a = (long)(R::unif_rand() * Kc); if(a >= Kc) a = (long)Kc - 1;
+      long b = (long)(R::unif_rand() * (Kc - 1)); if(b >= Kc - 1) b = (long)Kc - 2; if(b >= a) ++b;
+      i = pick(occ[a], -1); j = pick(occ[b], -1);
+    }else{
+      if(K2c < 1){ dg.sx += 1.0; return; }
+      long a = (long)(R::unif_rand() * K2c); if(a >= K2c) a = (long)K2c - 1;
+      i = pick(occ2[a], -1); j = pick(occ2[a], i);
+    }
+  }
+  auto lPair = [&](bool same, double Kx, double K2x, double na, double nb){
+    const double p1 = same ? 0.5 / (K2x * na * (na - 1.0)) : 0.5 / (Kx * (Kx - 1.0) * na * nb);
+    return std::log(rho / ((double)N * (double)(N - 1)) + (1.0 - rho) * p1); };
+  const int ci = cl[i], cj = cl[j];
+  const bool split = (ci == cj);
+  if(rec){ rec->i = i; rec->j = j; rec->dir = 0; }
+  std::vector<int> E;                                  // empty labels of the merged state
+  for(int h = 0; h < H; ++h) if(ss.nh(h) == 0.0 || (!split && h == cj)) E.push_back(h);
+  if(split && E.empty()){ dg.sx += 1.0; return; }
+  std::vector<long> mem; std::vector<char> side;
+  auto fill_mem = [&](){ mem.reserve((size_t)(ss.nh(ci) + (split ? 0.0 : ss.nh(cj))));
+    if(memb){ for(long k : (*memb)[ci]) if(k != i && k != j) mem.push_back(k);
+              if(!split) for(long k : (*memb)[cj]) if(k != i && k != j) mem.push_back(k); }
+    else for(long k = 0; k < N; ++k){ if(k == i || k == j) continue; const int b = cl[k]; if(b == ci || b == cj) mem.push_back(k); } };
+  // lazy (merge on the production path): the uniforms of the random order are drawn here as before, the list is built later
+  const bool lazy = (!split && !rec && memb != nullptr);
+  std::vector<double> ubuf;
+  if(lazy){
+    const long nmem = (long)(ss.nh(ci) + ss.nh(cj)) - 2;
+    if(nmem > 1){ ubuf.resize((size_t)(nmem - 1)); for(size_t q = 0; q < ubuf.size(); ++q) ubuf[q] = R::unif_rand(); }   // t = nmem-1, ..., 1
+  }else{
+    fill_mem();
+    for(long t = (long)mem.size() - 1; t > 0; --t){ long r = (long)(R::unif_rand() * (t + 1)); if(r > t) r = t; std::swap(mem[t], mem[r]); }
+    side.assign(mem.size(), 0);
+  }
+  auto merge_mem = [&](){     // builds mem in the random order fixed by ubuf (lazy) and the sides of a merge
+    if(lazy){ fill_mem(); const long nmem = (long)mem.size();
+      for(long t = nmem - 1; t > 0; --t){ long r = (long)(ubuf[(size_t)(nmem - 1 - t)] * (t + 1)); if(r > t) r = t; std::swap(mem[t], mem[r]); }
+      side.assign(mem.size(), 0); }
+    for(size_t t = 0; t < mem.size(); ++t) side[t] = (cl[mem[t]] == cj) ? 1 : 0; };
+  const int c = ci; int e = -1;
+  double lq, mc, me, u = NAN, llab = 0.0, lalpha, ll2, lu_pre = 0.0; bool have_lu = false, vok = true;
+  cdp_css ss2 = ss; arma::vec V2 = V, w2 = w;
+  std::vector<double> lw;
+  if(split){
+    dg.sp += 1.0;
+    cdp_sub sub;
+    lq = U.sams_alloc(i, j, mem, side, ss.lambda, true, tb, &sub);
+    me = sub.m; mc = ss.nh(c) - me;
+    if(wmode == 2) u = R::rbeta(1.0 + mc, 1.0 + me);
+    if(labmode == 1){
+      if(wmode == 2) cdp_sams_labw_w(ss.nh, w, c, mc, me, u, M, E, lw); else cdp_sams_labw_B(ss.nh, c, mc, me, M, E, lw);
+      llab = cdp_logsumexp(lw);                                   // log Omega
+      const double r = R::unif_rand(); double cum = 0.0; size_t k = E.size() - 1;
+      for(size_t q = 0; q < E.size(); ++q){ cum += std::exp(lw[q] - llab); if(r <= cum){ k = q; break; } }
+      e = E[k];
+    }else{
+      size_t k = (size_t)(R::unif_rand() * E.size()); if(k >= E.size()) k = E.size() - 1;
+      e = E[k]; llab = std::log((double)E.size());               // -log P(e)
+    }
+    U.css_split(ss2, c, e, mc, sub);
+    double lt = 0.0;                                              // label-dependent part of the log ratio (labmode 0 only)
+    if(wmode == 2){
+      const double T = w(c) + w(e); w2(c) = T * u; w2(e) = T * (1.0 - u); vok = cdp_sticks_from_w(w2, V2);
+      if(labmode == 0) lt = cdp_logpw(w2, M) - cdp_logpw(w, M) + mc * std::log(w2(c)) + me * std::log(w2(e)) - ss.nh(c) * std::log(w(c))
+                            + R::dbeta(w(c) / T, 1.0 + ss.nh(c), 1.0, 1) - R::dbeta(u, 1.0 + mc, 1.0 + me, 1);
+    }else{
+      if(wmode == 1) cdp_sams_refreshV(V2, ss2.nh, M, std::min(c, e), std::max(c, e)); else cdp_sams_refreshV(V2, ss2.nh, M, 0, H - 2);
+      w2 = cdp_weights(V2);
+      if(labmode == 0) lt = cdp_logpB(ss2.nh, M) - cdp_logpB(ss.nh, M);
+    }
+    bool ok = vok; for(int h = 0; h < H; ++h) if(!(w2(h) > 0.0)) ok = false;
+    ll2 = ok ? U.marg(w2, ss2, 1) : -INFINITY;
+    if(anchor != 0) la = lPair(false, Kc + 1.0, K2c - (ss.nh(c) > 1.0) + (mc > 1.0) + (me > 1.0), mc, me) - lPair(true, Kc, K2c, ss.nh(c), 0.0);
+    lalpha = ll2 - ll_cur - lq + llab + lt + la;
+    if(!std::isfinite(llab) || (wmode == 2 && !(u > 0.0 && u < 1.0))) lalpha = -INFINITY;
+    if(rec){ rec->ll2 = ll2; }
+  }else{
+    dg.mp += 1.0;
+    e = cj;
+    if(!lazy) merge_mem();
+    mc = ss.nh(c); me = ss.nh(e); const double m = mc + me;
+    U.css_merge(ss2, c, e);
+    double lt = 0.0;
+    if(wmode == 2){
+      const double T = w(c) + w(e); u = R::rbeta(1.0 + m, 1.0); w2(c) = T * u; w2(e) = T * (1.0 - u); vok = cdp_sticks_from_w(w2, V2);
+      const double urev = w(c) / T;
+      if(labmode == 1){ cdp_sams_labw_w(ss2.nh, w2, c, mc, me, urev, M, E, lw); llab = -cdp_logsumexp(lw); }
+      else{ llab = -std::log((double)E.size());
+        lt = cdp_logpw(w2, M) - cdp_logpw(w, M) + m * std::log(w2(c)) - mc * std::log(w(c)) - me * std::log(w(e))
+             + R::dbeta(urev, 1.0 + mc, 1.0 + me, 1) - R::dbeta(u, 1.0 + m, 1.0, 1); }
+    }else{
+      if(wmode == 1) cdp_sams_refreshV(V2, ss2.nh, M, std::min(c, e), std::max(c, e)); else cdp_sams_refreshV(V2, ss2.nh, M, 0, H - 2);
+      w2 = cdp_weights(V2);
+      if(labmode == 1){ cdp_sams_labw_B(ss2.nh, c, mc, me, M, E, lw); llab = -cdp_logsumexp(lw); }
+      else{ llab = -std::log((double)E.size()); lt = cdp_logpB(ss2.nh, M) - cdp_logpB(ss.nh, M); }
+    }
+    bool ok = vok; for(int h = 0; h < H; ++h) if(!(w2(h) > 0.0)) ok = false;
+    ll2 = ok ? U.marg(w2, ss2, 1) : -INFINITY;
+    if(anchor != 0) la = lPair(true, Kc - 1.0, K2c - (mc > 1.0) - (me > 1.0) + 1.0, m, 0.0) - lPair(false, Kc, K2c, mc, me);
+    // the reverse-split allocation log probability lq is <= 0, so lalpha = bound + lq <= bound: the uniform is drawn first and
+    // the merge is rejected without computing lq when log U >= bound (same decision for the same U)
+    const bool bad = (!std::isfinite(llab) || (wmode == 2 && !(u > 0.0 && u < 1.0 && w(c) / (w(c) + w(e)) < 1.0)));   // reverse density 0
+    const double bound = ll2 - ll_cur + llab + lt + la;
+    if(bad || !std::isfinite(bound)){ lalpha = -INFINITY; lq = NAN; }
+    else{
+      if(!rec){ lu_pre = std::log(R::unif_rand()); have_lu = true; }
+      if(have_lu && lu_pre >= bound){ lalpha = -INFINITY; lq = NAN; dg.mx += 1.0; }
+      else{   // reverse-split allocation probability (no random numbers)
+        if(lazy) merge_mem();
+        lq = U.sams_alloc(i, j, mem, side, ss.lambda, false, tb, nullptr);
+        lalpha = bound + lq; }
+    }
+    if(rec){ rec->ll2 = ll2; }
+  }
+  const bool acc = have_lu ? (std::isfinite(lalpha) && lu_pre < lalpha) : (std::isfinite(lalpha) ? (std::log(R::unif_rand()) < lalpha) : false);
+  if(rec){ rec->dir = split ? 1 : 2; rec->c = c; rec->e = e; rec->mem = mem; rec->side = side; rec->u = u; rec->lq = lq; rec->llab = llab;
+           rec->lalpha = lalpha; rec->acc = acc; rec->V2 = V2; rec->w2 = w2; }
+  if(acc){
+    if(split){ cl[j] = e; for(size_t t = 0; t < mem.size(); ++t) if(side[t]) cl[mem[t]] = e; dg.sa += 1.0; }
+    else{ cl[j] = c; for(size_t t = 0; t < mem.size(); ++t) if(side[t]) cl[mem[t]] = c; dg.ma += 1.0; }
+    if(memb){ std::vector<long>& Lc = (*memb)[c]; std::vector<long>& Le = (*memb)[e]; Lc.clear(); Le.clear(); Lc.push_back(i);
+      if(split){ Le.push_back(j); for(size_t t = 0; t < mem.size(); ++t) (side[t] ? Le : Lc).push_back(mem[t]); }
+      else{ Lc.push_back(j); for(size_t t = 0; t < mem.size(); ++t) Lc.push_back(mem[t]); } }
+    ll_cur = ll2; ss = ss2; V = V2; w = w2;
+  }
+}
+
+// =====================================================================================================================
+//  The sweep (one function for both blocks), the scale draw, the block entries, move R
+// =====================================================================================================================
+// settings: the named list parameters$cdp of a CDP state (the cdp_control argument of the R functions, cdp_attach); a missing
+// element means the default. All counts and flags 0 = the plain Gibbs sampler.
+// Tuning-free configuration (SPEC_NOTUNING.md; cdp_control(sams = "H", mmix_slice = 1, smix_slice = 1, fast = 1, kres = 1)):
+//   sams_H = 1      split-merge attempts = H (the truncation of the block) per sweep, a state-independent count;
+//   mmix_slice = 1  one slice-sampling update of log M per sweep on [log N^L, log N^U] (shrinkage on the whole domain, no width);
+//   smix_slice = 1  one slice-sampling update per sweep along the scale orbit (stepping out with width 1 in log s, shrinkage).
+// Old mechanisms, kept as explicit options for comparison: sams (a count), mmix (prior / random-walk proposals), smix (random-walk
+// proposals of sd smix_sd). neg: Geweke negative controls only (1 omit the Jacobian of the orbit target; 2 slice domain of log M
+// [log N^L, 2 log N^U]; 3 one-sided orbit domain ls <= 0); never set by cdp_control().
+struct cdp_opts { double sams = 0, sams_H = 0, sams_anchor = 2, mmix = 0, mmix_slice = 0, mmix_prior = 1, mmix_sd = 0.7, smix = 0, smix_slice = 0, smix_sd = 0.15, fast = 0, kres = 0, neg = 0; };
+inline cdp_opts cdp_read_opts(const Rcpp::List& parameters){
+  Rcpp::List g; if(parameters.containsElementNamed("cdp") && !Rf_isNull(parameters["cdp"])) g = Rcpp::List(parameters["cdp"]);
+  cdp_opts o;
+  o.sams = cdp_opt(g, "sams", 0); o.sams_H = cdp_opt(g, "sams_H", 0); o.sams_anchor = cdp_opt(g, "sams_anchor", 2);
+  o.mmix = cdp_opt(g, "mmix", 0); o.mmix_slice = cdp_opt(g, "mmix_slice", 0); o.mmix_prior = cdp_opt(g, "mmix_prior", 1); o.mmix_sd = cdp_opt(g, "mmix_sd", 0.7);
+  o.smix = cdp_opt(g, "smix", 0); o.smix_slice = cdp_opt(g, "smix_slice", 0); o.smix_sd = cdp_opt(g, "smix_sd", 0.15);
+  o.fast = cdp_opt(g, "fast", 0); o.kres = cdp_opt(g, "kres", 0); o.neg = cdp_opt(g, "neg", 0);
+  return o;
+}
+struct cdp_work { cdp_kcache kern, k2; };   // the two kernel caches (kept across the proposals of one sweep)
+
+// The 1-D log target of the slice update along the scale orbit at log s = ls, for the state (Yt, w, Sigma, lambda) of the unit set U:
+//   cdp_orbit_lprior(T_ls x) + log L(w, Yt2, Sig2),  L the allocation-summed likelihood with the kernel rebuilt at Sig2 (kern_build:
+// the random-effects statistics (A_s, a_s, c_s) are recomputed at Sig2). The image and its kernel cache are left in (Yt2, Sig2, lam2, kc).
+// -Inf where the map is undefined (r^2 <= 0) or a factorisation fails (the target is numerically 0 there).
+inline double cdp_orbit_ltarget(const cdp_units& U, const arma::mat& Yt, const arma::vec& w, const arma::mat& Sigma, double lambda, double ls,
+                                const cdp_smix_prior& pr, cdp_kcache& kc, arma::mat& Yt2, arma::mat& Sig2, double& lam2, int jac = 1){
+  double r2; if(!cdp_smix_map(Yt, w, Sigma, lambda, ls, Yt2, Sig2, lam2, &r2)) return -INFINITY;
+  try{
+    const double lp = cdp_orbit_lprior(Sig2, lam2, Yt2, r2, ls, pr, jac); if(!std::isfinite(lp)) return -INFINITY;
+    U.kern_build(Yt2, w, Sig2, kc);
+    const double out = lp + kc.ll0; return std::isfinite(out) ? out : -INFINITY;
+  }catch(...){ return -INFINITY; }
+}
+
+// One sweep of the unified update (steps 0s, 0m, 1, 1b, 2, 3, 5, 6 of the note at the top) on the CDP state tau (the list the
+// package's DP() creates: pi, V, M, y, y_raw, cluster, samples, lambda, sigma | Sigma, parameters) given the unit set U.
+// Returns tau with pi, V, M, y, y_raw, cluster, samples, lambda and the current scale (changed only by 0s) written; the scale
+// draw (step 8) is cdp_scale_draw. M ranges over [N^L, N^Uexp], N = number of units.
+inline Rcpp::List cdp_sweep(cdp_units& U, Rcpp::List tau, double L, double Uexp, const cdp_opts& O, cdp_work* wk = nullptr){
+  using namespace Rcpp;
+  cdp_work w_loc; cdp_work& WK = wk ? *wk : w_loc;
+  List parameters = tau["parameters"];
+  const bool uni = parameters.containsElementNamed("sd");
+  const long N = U.N;
+  const int p = U.p;
+  if(as<int>(parameters["p"]) != p) stop("CDP update: the dimension of the units does not match the state");
+  double M = tau["M"];
+  double lambda = tau["lambda"];
+  double sigma = 1.0;
+  arma::mat Sigma(p, p, arma::fill::zeros);
+  if(uni){ sigma = tau["sigma"]; Sigma(0, 0) = sigma * sigma; }
+  else Sigma = as<arma::mat>(as<NumericMatrix>(tau["Sigma"]));
+  if(uni){ if(as<double>(parameters["mu"]) != 0.0) stop("exact CDP update requires mu = 0"); }
+  else { NumericVector mu0 = parameters["mu"]; for(int j = 0; j < mu0.length(); ++j) if(mu0[j] != 0.0) stop("exact CDP update requires mu = 0"); }
+
+  IntegerVector cluster = tau["cluster"];
+  if((long)cluster.size() != N) stop("CDP update: the allocation vector must have one entry per unit");
+  int* clp = cluster.begin();
+  NumericVector pi_r = tau["pi"];
+  NumericMatrix y_r = tau["y"];
+  const int H = y_r.nrow();
+  CharacterVector p_names = rownames(y_r);
+  arma::mat Yt = tau.containsElementNamed("y_raw") ? as<arma::mat>(as<NumericMatrix>(tau["y_raw"])) : as<arma::mat>(y_r);
+  arma::vec w = as<arma::vec>(pi_r);
+  arma::vec V(H);
+  if(tau.containsElementNamed("V")) V = as<arma::vec>(as<NumericVector>(tau["V"]));
+  else { double rem = 1.0; for(int h = 0; h < H - 1; ++h){ double v = (rem > 0.0) ? w(h) / rem : 0.5; if(v > 1.0 - 1e-12) v = 1.0 - 1e-12; if(v < 1e-300) v = 1e-300; V(h) = v; rem -= w(h); } V(H - 1) = 1.0; w = cdp_weights(V); }
+
+  U.set_Sigma(Sigma);                                       // per-unit statistics at the current scale
+  const double Mlo = std::pow((double)N, L), Mhi = std::pow((double)N, Uexp);
+  // binary outcome: the residual scale sigma is fixed at 1 by the model (the caller sets tau["sigma_fixed"]); the scale move must not run
+  const bool sigma_fixed = tau.containsElementNamed("sigma_fixed") && Rcpp::as<bool>(tau["sigma_fixed"]);
+  const int sams_n = (O.sams_H != 0) ? H : (int)O.sams, anchor = (int)O.sams_anchor, o_mmix = (int)O.mmix, o_smix = sigma_fixed ? 0 : (int)O.smix;
+  // smix_slice = 2: the orbit slice with the latent b carried along (cdp_orbit_b_slice), applied by the caller of the random-effects
+  // block after b | rest; the b-integrated step 0s of this sweep is then skipped for the general units. Homogeneous units (no latent): 2 = 1.
+  const int o_mslice = (int)O.mmix_slice, neg = (int)O.neg;
+  const int o_sslice = sigma_fixed ? 0 : (((int)O.smix_slice == 1 || ((int)O.smix_slice >= 2 && !U.gen)) ? 1 : 0);
+  const bool o_fast = O.fast != 0, mm_prior = O.mmix_prior != 0;
+  const bool any_new = (sams_n > 0 || o_mmix > 0 || o_smix > 0 || o_mslice > 0 || o_sslice > 0);
+  double d_mm_acc = 0, d_sm_acc = 0; int d_ms_neval = 0, d_ss_neval = 0; double d_ss_ls = 0.0;
+
+  // kernel cache for the moves that sum the allocations out (0s, 0m) and for step 1 (same probabilities as the direct draw)
+  const bool use_kern = (o_smix > 0 || o_mmix > 0 || o_mslice > 0 || o_sslice > 0) && H > 1;
+  cdp_kcache& kern = WK.kern;                                // cache for the current (Yt, Sigma); replaced on an accepted 0s proposal
+  double ll_kern = NAN;                                      // allocation-summed log-likelihood at the current (Yt, Sigma, w)
+  if(use_kern){ U.kern_build(Yt, w, Sigma, kern); ll_kern = kern.ll0; }
+  cdp_smix_prior pr; pr.uni = uni;
+  if(o_smix > 0 || o_sslice > 0){ pr.a = parameters["a"]; pr.b = parameters["b"];
+    if(uni){ pr.v = parameters["v"]; pr.k = parameters["k"]; } else { pr.d = parameters["d"]; pr.Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"])); } }
+
+  // 0s (slice). One slice-sampling update of log s along the orbit of the variance-preserving map T_ls (cdp_smix_map) through the
+  //     current state, allocations summed out: 1-D target cdp_orbit_ltarget (priors of Sigma and lambda, atom prior, Jacobian
+  //     s^{p(p+1)-2} r^{Hp}, allocation-summed likelihood with the kernel rebuilt at s^2 Sigma). Domain ls < log(1 + S / tr Sigma) / 2
+  //     (r^2 > 0; -Inf beyond), stepping out with width 1 and shrinkage (cdp_slice_stepout). The current point is ls = 0.
+  if(o_sslice > 0 && use_kern){
+    arma::mat Yt2, Sig2; double lam2 = lambda; cdp_kcache& k2 = WK.k2; const int jac = (neg == 1) ? 0 : 1;
+    const double g0 = cdp_orbit_lprior(Sigma, lambda, Yt, 1.0, 0.0, pr, jac) + ll_kern;
+    if(std::isfinite(g0)){
+      auto lg = [&](double ls) -> double { return cdp_orbit_ltarget(U, Yt, w, Sigma, lambda, ls, pr, k2, Yt2, Sig2, lam2, jac); };
+      int neval = 0; double g1 = g0;
+      const double ls = cdp_slice_stepout(0.0, g0, 1.0, lg, neval, &g1, neg != 3);
+      if(neval > 0){   // the last evaluation was at ls: (Yt2, Sig2, lam2, k2) hold the new state and its kernel cache
+        Sigma = Sig2; Yt = Yt2; lambda = lam2; std::swap(kern, k2); ll_kern = kern.ll0; d_ss_ls = ls;
+        if(uni) sigma = std::sqrt(Sigma(0, 0));
+      }
+      d_ss_neval = neval;
+    }
+    U.set_Sigma(Sigma);
+  }
+
+  // 0s. variance-preserving scale move: Sigma -> s^2 Sigma, Yt -> r Yt, lambda -> lambda r^2 / s^2, r^2 = 1 + (1 - s^2) tr(Sigma) / S,
+  //     S = sum_h w_h |eta_h|^2 (cdp_smix_map); log s ~ N(0, smix_sd^2); log alpha = dlog p(Sigma) + dlog p(lambda) + (p(p+1) - 2) log s
+  //     + log L'(w, Yt', Sigma') - log L(w, Yt, Sigma), L = prod_i sum_h w_h exp(c_i + eta_h' a_i - eta_h' A_i eta_h / 2) (the per-unit
+  //     statistics are those at the proposed scale: for the general units they depend on Sigma and are rebuilt by kern_build).
+  //     Old mechanism (random walk of sd smix_sd), kept as an option for comparison.
+  if(o_smix > 0 && use_kern){
+    const double sd = O.smix_sd;
+    double t_cur = cdp_smix_lprior(Sigma, lambda, pr) + ll_kern;
+    arma::mat Yt2, Sig2; double lam2; cdp_kcache& k2 = WK.k2;
+    for(int r = 0; r < o_smix; ++r){
+      const double ls = sd * R::norm_rand();
+      if(!cdp_smix_map(Yt, w, Sigma, lambda, ls, Yt2, Sig2, lam2)) continue;     // map undefined: reject
+      U.kern_build(Yt2, w, Sig2, k2);
+      const double t_p = cdp_smix_lprior(Sig2, lam2, pr) + k2.ll0;
+      const double la = t_p - t_cur + (p * (p + 1.0) - 2.0) * ls;
+      if(std::isfinite(la) && std::log(R::unif_rand()) < la){
+        Sigma = Sig2; Yt = Yt2; lambda = lam2; t_cur = t_p; d_sm_acc += 1; std::swap(kern, k2); ll_kern = kern.ll0;
+        if(uni){ sigma = std::sqrt(Sigma(0, 0)); }
+      }
+    }
+    U.set_Sigma(Sigma);
+  }
+
+  // 0m (slice). One slice-sampling update of log M per sweep with the sticks non-centred (u_h = (1 - V_h)^M fixed, cdp_mmix_map) and the
+  //     allocations summed out. The prior is uniform in (log M, u) on [log Mlo, log Mhi] x (0, 1)^(H-1), so the 1-D target is
+  //     log L(w(V(u, M)), Yt, Sigma): the whole domain is the initial interval and shrinkage narrows it (cdp_slice_bounded, no width).
+  //     A point whose sticks leave (0, 1 - 1e-12] has target 0 (the same restriction the proposals apply symmetrically).
+  if(o_mslice > 0 && use_kern){
+    const double lMlo = std::log(Mlo), lMhi = (neg == 2) ? 2.0 * std::log(Mhi) : std::log(Mhi);
+    const double M0 = M; const arma::vec V0 = V; arma::vec Vp, wp;
+    auto lg = [&](double lM) -> double { if(!cdp_mmix_map(V0, M0, std::exp(lM), Vp)) return -INFINITY; wp = cdp_weights(Vp); const double v = U.kern_ll(kern, Yt, wp); return std::isfinite(v) ? v : -INFINITY; };
+    int neval = 0; double g1 = ll_kern;
+    const double lM1 = cdp_slice_bounded(lMlo, lMhi, std::log(M0), ll_kern, lg, neval, &g1);
+    if(neval > 0){ M = std::exp(lM1); V = Vp; w = wp; ll_kern = g1; }   // the last evaluation was at lM1: (Vp, wp) are its sticks and weights
+    d_ms_neval = neval;
+  }
+
+  // 0m. log M with the sticks non-centred on the prior (u_h = (1 - V_h)^M fixed: V'_h = 1 - (1 - V_h)^(M/M'), cdp_mmix_map) and the
+  //     allocations summed out: log alpha = log L(w(V'), Yt, Sigma) - log L(w(V), Yt, Sigma). Old mechanism (a count of proposals),
+  //     kept as an option for comparison. Proposal from the prior, log M' ~ U(log Mlo,
+  //     log Mhi) (mmix_prior = 1): the proposal is independent of the current M, and because u is kept by every accepted proposal the
+  //     candidates V'(M') = 1 - u^(1/M') of all mmix proposals are determined up front; their likelihoods are evaluated in one batch and
+  //     the acceptances decided in order with the same random numbers (log M' then, when its sticks are in (0, 1 - 1e-12], the uniform)
+  //     as the sequential loop. A proposal whose sticks leave (0, 1 - 1e-12] is rejected (symmetric in both directions).
+  //     mmix_prior = 0 (comparison only): random walk log M' = log M + mmix_sd z, sequential.
+  if(o_mmix > 0 && use_kern){
+    double ll_cur = ll_kern;
+    if(mm_prior){
+      const double lMlo = std::log(Mlo), lMhi = std::log(Mhi); const double M0 = M; const arma::vec V0 = V;
+      std::vector<double> Mps(o_mmix), lus(o_mmix, 0.0), lls; std::vector<arma::vec> Vps(o_mmix), wps; std::vector<int> ids;
+      for(int r = 0; r < o_mmix; ++r){
+        Mps[r] = std::exp(lMlo + (lMhi - lMlo) * R::unif_rand());
+        if(cdp_mmix_map(V0, M0, Mps[r], Vps[r])){ lus[r] = std::log(R::unif_rand()); ids.push_back(r); wps.push_back(cdp_weights(Vps[r])); }
+      }
+      U.kern_ll_multi(kern, Yt, wps, lls);
+      for(size_t k = 0; k < ids.size(); ++k){ const int r = ids[k];
+        if(std::isfinite(lls[k]) && lus[r] < lls[k] - ll_cur){ M = Mps[r]; V = Vps[r]; w = wps[k]; ll_cur = lls[k]; d_mm_acc += 1; } }
+    }else{
+      const double sd = O.mmix_sd; arma::vec Vp(H);
+      for(int r = 0; r < o_mmix; ++r){
+        const double Mp = M * std::exp(sd * R::norm_rand());
+        if(Mp < Mlo || Mp > Mhi || !cdp_mmix_map(V, M, Mp, Vp)) continue;
+        const arma::vec wp = cdp_weights(Vp); const double ll_p = U.kern_ll(kern, Yt, wp);
+        if(std::isfinite(ll_p) && std::log(R::unif_rand()) < ll_p - ll_cur){ M = Mp; V = Vp; w = wp; ll_cur = ll_p; d_mm_acc += 1; }
+      }
+    }
+  }
+
+  arma::rowvec cc = w.t() * Yt;
+  arma::mat eta = Yt.each_row() - cc;
+
+  // 1. allocations | centred atoms, w (from the kernel cache when it is built: same probabilities)
+  if(use_kern) U.kern_alloc(kern, Yt, w, cluster);
+  else U.alloc_direct(eta, w, cluster);
+  cdp_css ss; U.css_build(clp, H, lambda, ss);
+
+  // 1b. SAMS split-merge attempts on (C, V) | M, lambda, Sigma, atoms integrated out
   cdp_sams_diag sdg;
   if(sams_n > 0 && H > 1){
-    cdp_sams_ctx cx; cx.sig = sams_sig; cx.XtX = Xm.t() * Xm;
-    if(uni){ cx.v = parameters["v"]; cx.k = parameters["k"]; } else { cx.d = parameters["d"]; cx.Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"])); }
-    arma::mat Qs;
-    double ll_s = cdp_loglik_fast(w, ss, &cx, &Qs);
+    double ll_s = U.marg(w, ss, 1); if(!std::isfinite(ll_s)) ll_s = U.marg(w, ss, 0);
     cdp_sams_tab tb; cdp_sams_mktab(tb, N, p, lambda);
     std::vector<std::vector<long>> memb(H);
     for(long k = 0; k < N; ++k) memb[clp[k]].push_back(k);
-    for(int a = 0; a < sams_n; ++a) cdp_sams_attempt(Xm, cluster, ss, V, w, ll_s, M, sams_w, sams_lab, sdg, nullptr, sams_anchor, &tb, &cx, &Qs, &memb);
-    if(sams_sig){   // Sigma | B, w, lambda, X with the hidden atoms integrated out (SPEC identity (v))
-      if(uni){ sigma = std::sqrt(rinvgamma((N + cx.v) / 2.0, (cx.k * cx.v + Qs(0, 0)) / 2.0)); Sigma(0, 0) = sigma * sigma; }
-      else Sigma = riwishArma(cx.d + N, cx.Psi + Qs);
-      Sinv = arma::inv_sympd(Sigma); ss.Sinv = Sinv;
-    }
+    for(int a = 0; a < sams_n; ++a) cdp_sams_attempt(U, cluster, ss, V, w, ll_s, M, 2, 1, sdg, nullptr, anchor, &tb, &memb);
   }
 
-  if(o_tim) tim_mark();
-  // A. label transpositions (agent labelM): (w, B) permuted jointly, accepted with p(w'|M) / p(w|M)
-  if(H > 1 && (o_padj > 0 || o_prnd > 0)){
-    std::vector<int> pos(H); for(int h = 0; h < H; ++h) pos[h] = h;
-    double lcur = cdp_logpw_M(w, M);
-    arma::vec wp(H), Vp(H);
-    for(int r = 0; r < o_padj + o_prnd; ++r){
-      int j, k;
-      if(r < o_padj){ j = (int)(R::unif_rand() * (H - 1)); if(j > H - 2) j = H - 2; k = j + 1; }
-      else{ j = (int)(R::unif_rand() * H); if(j > H - 1) j = H - 1; k = (int)(R::unif_rand() * (H - 1)); if(k > H - 2) k = H - 2; if(k >= j) ++k; if(j > k) std::swap(j, k); }
-      d_pprop += 1;
-      wp = w; std::swap(wp(j), wp(k));
-      if(!cdp_sticks_from_w(wp, Vp)) continue;
-      const double lp = cdp_logpw_M(wp, M);
-      if(std::log(R::unif_rand()) < lp - lcur){
-        w = wp; V = Vp; lcur = lp; std::swap(pos[j], pos[k]);
-        std::swap(ss.nh(j), ss.nh(k)); ss.S.swap_rows(j, k); d_pacc += 1;
-      }
-    }
-    std::vector<int> newlab(H); for(int h = 0; h < H; ++h) newlab[pos[h]] = h;
-    for(long i = 0; i < N; ++i) clp[i] = newlab[clp[i]];
-  }
-
-  if(o_tim) tim_mark();
-  // 2. sticks, one at a time, hidden atoms integrated out;  3. M | V
+  // 2. sticks, one at a time, atoms integrated out: proposal V_h' ~ Beta(1 + n_h, M + n_{>h}), accepted with the marginal ratio;  3. M | V
   if(H > 1){
     arma::vec tail(H, arma::fill::zeros);
     for(int h = H - 2; h >= 0; --h) tail(h) = tail(h + 1) + ss.nh(h + 1);
-    if(!(o_skip & 2)){
-      double ll_cur;
-      if(o_fast){ if(!cdp_loglik_fsafe(w, ss, ll_cur)) ll_cur = cdp_loglik(w, ss); } else ll_cur = cdp_loglik(w, ss);
-      for(int h = 0; h < H - 1; ++h){
-        arma::vec Vp = V;
-        double v = R::rbeta(1.0 + ss.nh(h), M + tail(h));
-        if(v > 1.0 - 1e-12) v = 1.0 - 1e-12;
-        Vp(h) = v;
-        arma::vec wp = cdp_weights(Vp);
-        double ll_p;
-        if(o_fast){ if(!cdp_loglik_fsafe(wp, ss, ll_p)) ll_p = -INFINITY; } else ll_p = cdp_loglik(wp, ss);
-        if(std::log(R::unif_rand()) < ll_p - ll_cur){ V = Vp; w = wp; ll_cur = ll_p; }
-      }
+    const int route = o_fast ? 1 : 0;
+    double ll_cur = U.marg(w, ss, route); if(!std::isfinite(ll_cur)) ll_cur = U.marg(w, ss, 0);
+    for(int h = 0; h < H - 1; ++h){
+      arma::vec Vp = V;
+      double v = R::rbeta(1.0 + ss.nh(h), M + tail(h));
+      if(v > 1.0 - 1e-12) v = 1.0 - 1e-12;
+      Vp(h) = v;
+      arma::vec wp = cdp_weights(Vp);
+      const double ll_p = U.marg(wp, ss, route);
+      if(std::log(R::unif_rand()) < ll_p - ll_cur){ V = Vp; w = wp; ll_cur = ll_p; }
     }
-    if(!(o_skip & 4)){
-      double slog = 0.0; for(int h = 0; h < H - 1; ++h) slog += std::log(1.0 - V(h));
-      M = as<NumericVector>(rtgamma(1, H - 1, -1.0 / slog, pow(N, L), pow(N, U)))[0];
-    }
-    // B. joint (M, V) moves, B fixed (agent labelM)
-    if(o_Mnc > 0 && !(o_skip & 4)){
-      const int type = (int)O.Mnc_type, set = (int)O.Mnc_set;
-      const double sd = O.Mnc_sd;
-      std::vector<char> inset(H - 1);
-      for(int h = 0; h < H - 1; ++h) inset[h] = (set == 0) ? 1 : ((set == 1) ? (ss.nh(h) == 0) : (ss.nh(h) == 0 && tail(h) == 0));
-      double ll_cur; if(!cdp_loglik_fsafe(w, ss, ll_cur)) ll_cur = cdp_loglik(w, ss);
-      arma::vec Vp(H);
-      for(int r = 0; r < o_Mnc; ++r){
-        const double Mp = std::exp(std::log(M) + sd * R::norm_rand());
-        d_Mprop += 1;
-        if(Mp < Mlo || Mp > Mhi) continue;
-        Vp = V; bool ok = true;
-        for(int h = 0; h < H - 1 && ok; ++h) if(inset[h]){
-          const double a = 1.0 + ss.nh(h);
-          const double v = (type == 0) ? R::rbeta(a, Mp + tail(h)) : cdp_stick_qmap(V(h), a, M + tail(h), Mp + tail(h));
-          if(!(v > 0.0) || v > 1.0 - 1e-12) ok = false; else Vp(h) = v;
-        }
-        if(!ok) continue;
-        arma::vec wp = cdp_weights(Vp); double ll_p;
-        if(!cdp_loglik_fsafe(wp, ss, ll_p)) continue;
-        const double lr = cdp_Mnc_prior_lr(V, ss.nh, tail, inset, M, Mp) + ll_p - ll_cur;
-        if(std::log(R::unif_rand()) < lr){ M = Mp; V = Vp; w = wp; ll_cur = ll_p; d_Macc += 1; }
-      }
-    }
+    double slog = 0.0; for(int h = 0; h < H - 1; ++h) slog += std::log(1.0 - V(h));
+    M = as<NumericVector>(rtgamma(1, H - 1, -1.0 / slog, Mlo, Mhi))[0];
   }else{ w(0) = 1.0; M = 0; }
 
-  if(o_tim) tim_mark();
-  // C. collapsed scale updates (agent labelM): log lambda by slice sampling, then Sigma | B, w, lambda, X
-  if(o_lam > 0 && H > 0){
-    const double a = parameters["a"], b = parameters["b"];
-    const double W = O.lam_w; const int mmax = 20;
-    double e0 = std::log(lambda), f0 = cdp_lam_logtarget_f(e0, w, ss, a, b); d_lnev += 1;
-    for(int r = 0; r < o_lam; ++r){
-      const double y = f0 + std::log(R::unif_rand());
-      double lo = e0 - W * R::unif_rand(), hi = lo + W;
-      int J = (int)(mmax * R::unif_rand()), K = mmax - 1 - J;
-      while(J > 0 && y < cdp_lam_logtarget_f(lo, w, ss, a, b)){ lo -= W; --J; d_lnev += 1; }
-      while(K > 0 && y < cdp_lam_logtarget_f(hi, w, ss, a, b)){ hi += W; --K; d_lnev += 1; }
-      d_lnev += 2;
-      for(int it = 0; it < 200; ++it){
-        const double e1 = lo + R::unif_rand() * (hi - lo); const double f1 = cdp_lam_logtarget_f(e1, w, ss, a, b); d_lnev += 1;
-        if(y < f1){ e0 = e1; f0 = f1; break; }
-        if(e1 < e0) lo = e1; else hi = e1;
-      }
-    }
-    lambda = std::exp(e0); ss.lambda = lambda;
-  }
-  if(o_sig){
-    arma::mat Rr, Zz; cdp_loglik(w, ss, &Rr, &Zz);
-    arma::mat Q = Xm.t() * Xm - Zz.t() * Zz; Q = 0.5 * (Q + Q.t());
-    if(uni){ const double v = parameters["v"]; const double k = parameters["k"];
-      const double s2 = rinvgamma((N + v) / 2.0, (k * v + Q(0, 0)) / 2.0); sigma = std::sqrt(s2); Sigma(0, 0) = s2; }
-    else{ arma::mat Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"])); const double d = parameters["d"];
-      Sigma = riwishArma(d + N, Psi + Q); Sigma = 0.5 * (Sigma + Sigma.t()); }
-    Sinv = arma::inv_sympd(Sigma); ss.Sinv = Sinv;
-  }
-
-  if(o_tim) tim_mark();
-  // 4. hidden atoms | rest;  5. c and centred atoms
-  arma::mat R, Z;
-  cdp_loglik(w, ss, &R, &Z);
-  arma::mat G(H, p);
-  for(int j = 0; j < p; ++j) for(int h = 0; h < H; ++h) G(h, j) = R::norm_rand();
-  arma::mat Lc = arma::chol(Sigma, "lower");
-  Yt = arma::solve(arma::trimatu(R), Z) + arma::solve(arma::trimatu(R), G) * Lc.t();
+  // 5. hidden atoms | C, w, lambda, Sigma (joint Gaussian), then the centring
+  U.atoms_draw(w, ss, Sigma, Yt);
   cc = w.t() * Yt;
   eta = Yt.each_row() - cc;
 
   // 6. lambda | hidden atoms, Sigma
-  if(!(o_skip & 8)){
-    const double qf = arma::trace(Sinv * (Yt.t() * Yt));
+  {
+    const double qf = arma::trace(U.Sinv() * (Yt.t() * Yt));
     lambda = rinvgamma(as<double>(parameters["a"]) + 0.5 * H * p, as<double>(parameters["b"]) + 0.5 * qf);
   }
 
   NumericMatrix y_out(H, p), yraw_out(H, p), samples(N, p);
   for(int j = 0; j < p; ++j) for(int h = 0; h < H; ++h){ y_out(h, j) = eta(h, j); yraw_out(h, j) = Yt(h, j); }
-  arma::mat Res(N, p);
-  for(long i = 0; i < N; ++i){ const int b = clp[i]; for(int j = 0; j < p; ++j){ samples(i, j) = eta(b, j); Res(i, j) = Xm(i, j) - eta(b, j); } }
+  for(long i = 0; i < N; ++i){ const int b = clp[i]; for(int j = 0; j < p; ++j) samples(i, j) = eta(b, j); }
   rownames(y_out) = p_names; rownames(yraw_out) = p_names;
   NumericVector pi_out(H), V_out(H);
   for(int h = 0; h < H; ++h){ pi_out[h] = w(h); V_out[h] = V(h); }
@@ -1306,57 +1426,362 @@ inline Rcpp::List update_DP_normal_exact_core(Rcpp::NumericMatrix X, Rcpp::List 
 
   tau["pi"] = pi_out; tau["V"] = V_out; tau["M"] = M; tau["y"] = y_out; tau["y_raw"] = yraw_out;
   tau["cluster"] = cluster; tau["samples"] = samples; tau["lambda"] = lambda; parameters["lambda"] = lambda;
-
-  // 7. sigma^2 / Sigma | rest
-  if(!(o_skip & 16)){
-    if(uni){
-      const double v = parameters["v"]; const double k = parameters["k"];
-      tau["sigma"] = sqrt(rinvgamma((N + v + H) / 2.0, (k * v + arma::accu(Res % Res) + arma::accu(Yt % Yt) / lambda) / 2.0));
-      parameters["sigma"] = tau["sigma"];
-    }else{
-      arma::mat Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"]));
-      const double d = parameters["d"];
-      arma::mat scale = Psi + Res.t() * Res + (Yt.t() * Yt) / lambda;
-      NumericMatrix covariance = wrap(riwishArma(d + N + H, scale));
-      tau["Sigma"] = covariance; parameters["Sigma"] = covariance;
-    }
-  }else{
-    if(uni){ tau["sigma"] = sigma; parameters["sigma"] = sigma; }
-    else { NumericMatrix covariance = wrap(Sigma); tau["Sigma"] = covariance; parameters["Sigma"] = covariance; }
-  }
-  if(o_tim) tim_mark();
+  // the current scale (changed only by 0s), for the caller and for the scale draw
+  if(uni){ tau["sigma"] = sigma; parameters["sigma"] = sigma; }
+  else { NumericMatrix covariance = wrap(Sigma); tau["Sigma"] = covariance; parameters["Sigma"] = covariance; }
   tau["parameters"] = parameters;
   if(any_new){
-    if(sams_n > 0){ tau["diag_sams_sp"] = sdg.sp; tau["diag_sams_sa"] = sdg.sa; tau["diag_sams_mp"] = sdg.mp; tau["diag_sams_ma"] = sdg.ma; tau["diag_sams_sx"] = sdg.sx; tau["diag_sams_mx"] = sdg.mx; }
-    if(o_padj > 0 || o_prnd > 0){ tau["diag_perm_prop"] = d_pprop; tau["diag_perm_acc"] = d_pacc; }
-    if(o_Mnc > 0){ tau["diag_Mnc_prop"] = d_Mprop; tau["diag_Mnc_acc"] = d_Macc; }
-    if(o_lam > 0) tau["diag_lam_nev"] = d_lnev;
-    if(o_mmix > 0){ tau["diag_mmix_acc"] = d_mm_acc; tau["diag_mmix_absdl"] = d_mm_dl; }
-    if(o_smix > 0){ tau["diag_smix_acc"] = d_sm_acc; tau["diag_smix_absdl"] = d_sm_dl; }
-    if(o_tim) for(size_t j = 0; j < tims.size(); ++j) tau[std::string("diag_t") + std::to_string(j + 1)] = tims[j];
+    if(sams_n > 0){ tau["diag_sams_n"] = (double)sams_n; tau["diag_sams_sp"] = sdg.sp; tau["diag_sams_sa"] = sdg.sa; tau["diag_sams_mp"] = sdg.mp; tau["diag_sams_ma"] = sdg.ma; tau["diag_sams_sx"] = sdg.sx; tau["diag_sams_mx"] = sdg.mx; }
+    if(o_mmix > 0) tau["diag_mmix_acc"] = d_mm_acc;
+    if(o_smix > 0) tau["diag_smix_acc"] = d_sm_acc;
+    if(o_mslice > 0) tau["diag_mslice_neval"] = (double)d_ms_neval;
+    if(o_sslice > 0){ tau["diag_sslice_neval"] = (double)d_ss_neval; tau["diag_sslice_ls"] = d_ss_ls; }
   }
   return tau;
 }
 
-// cdp.inner = r (default 1): r sweeps per call; the SAMS attempts are made only in the last one (the other moves in every one).
-// Each sweep leaves the posterior invariant, so their composition does. The diag_ counters are summed over the r sweeps.
+// Step 8: the scale given the points X (N x p: the observations of the residual block, or the random effects b just drawn) and the
+// atoms:  p = 1 (parameters has "sd"):  sigma^2 ~ IG((N + v + H)/2, (k v + sum_i (x_i - eta_{C_i})^2 + Yt'Yt / lambda) / 2);
+//         otherwise Sigma ~ IW(d + N + H, Psi + sum_i (x_i - eta_{C_i})(x_i - eta_{C_i})' + Yt'Yt / lambda).
+inline Rcpp::List cdp_scale_draw(const arma::mat& X, Rcpp::List tau){
+  using namespace Rcpp;
+  List parameters = tau["parameters"];
+  const bool uni = parameters.containsElementNamed("sd");
+  const long N = X.n_rows; const int p = X.n_cols;
+  IntegerVector cluster = tau["cluster"]; const int* clp = cluster.begin();
+  if((long)cluster.size() != N) stop("CDP scale draw: the allocation vector must have one entry per point");
+  const arma::mat eta = as<arma::mat>(as<NumericMatrix>(tau["y"]));
+  const arma::mat Yt = as<arma::mat>(as<NumericMatrix>(tau["y_raw"]));
+  const int H = eta.n_rows; const double lambda = tau["lambda"];
+  arma::mat Res(N, p);
+  for(long i = 0; i < N; ++i){ const int b = clp[i]; for(int j = 0; j < p; ++j) Res(i, j) = X(i, j) - eta(b, j); }
+  if(uni){
+    const double v = parameters["v"]; const double k = parameters["k"];
+    tau["sigma"] = sqrt(rinvgamma((N + v + H) / 2.0, (k * v + arma::accu(Res % Res) + arma::accu(Yt % Yt) / lambda) / 2.0));
+    parameters["sigma"] = tau["sigma"];
+  }else{
+    arma::mat Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"]));
+    const double d = parameters["d"];
+    arma::mat scale = Psi + Res.t() * Res + (Yt.t() * Yt) / lambda;
+    NumericMatrix covariance = wrap(riwishArma(d + N + H, scale));
+    tau["Sigma"] = covariance; parameters["Sigma"] = covariance;
+  }
+  tau["parameters"] = parameters;
+  return tau;
+}
+
+// residual block (observed points X, N x p): the sweep with the homogeneous units, then the scale draw
 inline Rcpp::List update_DP_normal_exact(Rcpp::NumericMatrix X, Rcpp::List tau, double L, double U){
-  const cdp_opts O = cdp_read_opts(Rcpp::List(tau["parameters"]));   // settings read once per call; kernel caches kept for the whole call
-  cdp_work wk;
-  const int inner = std::max(1, (int)O.inner);
-  if(inner == 1) return update_DP_normal_exact_core(X, tau, L, U, true, &O, &wk);
-  std::map<std::string, double> acc;
-  for(int r = 0; r < inner; ++r){
-    { Rcpp::CharacterVector nm = tau.names();                        // zero the counters left by the previous sweep
-      for(int j = 0; j < nm.size(); ++j){ std::string k = Rcpp::as<std::string>(nm[j]); if(k.rfind("diag_", 0) == 0) tau[k] = 0.0; } }
-    tau = update_DP_normal_exact_core(X, tau, L, U, r == inner - 1, &O, &wk);
-    Rcpp::CharacterVector nm = tau.names();
-    for(int j = 0; j < nm.size(); ++j){ std::string k = Rcpp::as<std::string>(nm[j]); if(k.rfind("diag_", 0) == 0) acc[k] += Rcpp::as<double>(tau[k]); }
-  }
-  for(auto& kv : acc) tau[kv.first] = kv.second;
-  return tau;
+  const cdp_opts O = cdp_read_opts(Rcpp::List(tau["parameters"]));
+  cdp_hunits units(Rcpp::as<arma::mat>(X)); cdp_work wk;
+  tau = cdp_sweep(units, tau, L, U, O, &wk);
+  return cdp_scale_draw(units.X, tau);
 }
 
+// ---- random-effects block ----
+// row -> row of B (subject index) through subject_to_B; -1 if the row's subject is not in the map
+inline std::vector<int> cdp_row_index(const Rcpp::CharacterVector& subject_id, const std::unordered_map<std::string, int>& subject_to_B){
+  const long N = subject_id.length(); std::vector<int> ix(N, -1);
+  for(long i = 0; i < N; ++i){ auto it = subject_to_B.find(std::string(subject_id[i])); if(it != subject_to_B.end()) ix[i] = it->second; }
+  return ix;
+}
+// Steps 0s-6 of the unified update for the random-effects distribution with b integrated out: r = partial residuals y - f - eta of the
+// rows, Z (rows x d), row_sub = row -> subject, nsub subjects (the units), sigma = the residual scale; B_tau = the CDP state of the
+// random-effects distribution (B_tau["Sigma"] = the current Sigma). The caller then draws b | rest (update_B) and Sigma | b, atoms
+// (cdp_scale_draw with X = b).
+inline Rcpp::List cdp_update_re(const Rcpp::NumericVector& r, const Rcpp::NumericMatrix& Z, const std::vector<int>& row_sub, int nsub, double sigma,
+                                Rcpp::List B_tau, double L = 0.0, double U = 0.5, cdp_work* wk = nullptr){
+  const cdp_opts O = cdp_read_opts(Rcpp::List(B_tau["parameters"]));
+  cdp_gunits units; units.init(r.begin(), Z, row_sub, nsub, sigma);
+  cdp_work w_loc;
+  return cdp_sweep(units, B_tau, L, U, O, wk ? wk : &w_loc);
+}
+
+/*
+ *  Step 0s of the random-effects block with the latent b CARRIED ALONG the orbit (cdp_control smix_slice = 2; author's decision
+ *  2026-10-20; derivation and checks: cdpfix/unify/reorbit/DERIVATION_reorbit.md). The scale map of step 0s is extended to b with the
+ *  allocations C held fixed (not summed out):
+ *      T_ls:  Sigma -> s^2 Sigma,  Yt -> r Yt (so eta -> r eta),  lambda -> lambda r^2 / s^2,  b_s -> r eta_{C_s} + s (b_s - eta_{C_s}),
+ *  s = e^ls, r^2 = 1 + (1 - s^2) tr(Sigma) / S, S = sum_h w_h |eta_h|^2 (cdp_smix_map). It is a one-parameter group on the orbit
+ *  through the state (r composes multiplicatively along the orbit, s trivially, so b composes: unit test G). The Jacobian of the full
+ *  map on (vech Sigma, vec Yt, lambda, vec b) is s^{p(p+1)-2} r^{Hp} (as before) times s^{Np} (b' = s b + terms free of b: block lower
+ *  triangular). Along the orbit the atom prior changes by r^{-Hp} and the b prior prod_s N(b'_s; r eta_{C_s}, s^2 Sigma) by s^{-Np}:
+ *  both cancel against the Jacobian, and with C fixed only the residual likelihood prod_s N(r_s; Z_s b'_s, sigma^2 I) remains:
+ *      g(ls) = log p_Sigma(s^2 Sigma) + log p_lambda(lambda r^2 / s^2) + (p(p+1) - 2) ls - RSS(r, s) / (2 sigma^2) + const,
+ *      RSS(r, s) = sum_s |r_s - r Z_s eta_{C_s} - s Z_s e_s|^2,  e_s = b_s - eta_{C_s}
+ *                = c0 - 2 r c_rm - 2 s c_rf + r^2 c_mm + 2 r s c_mf + s^2 c_ff,
+ *  with c0 = sum_s r_s'r_s, c_rm = sum_s eta_{C_s}' h_s, c_rf = sum_s e_s' h_s, c_mm = sum_s eta_{C_s}' G_s eta_{C_s}, c_mf = sum_s
+ *  eta_{C_s}' G_s e_s, c_ff = sum_s e_s' G_s e_s (G_s = Z_s'Z_s, h_s = Z_s'r_s: the per-subject sums of cdp_gunits): one pass over the
+ *  subjects, then every target evaluation is O(1) plus the two prior densities (no kernel rebuild). ls is drawn by slice sampling
+ *  exactly as in step 0s (cdp_slice_stepout, width 1, shrinkage; domain ls < ls_max = log(1 + S / tr Sigma) / 2 where r^2 > 0; the
+ *  slice is bounded: the IW prior sends the target to 0 as s -> 0, the IG prior as r -> 0). The current point is ls = 0.
+ *  Placement (bm.h cdp_re_block; harness re_sweep): after b | rest (update_B) and before Sigma | b, atoms (cdp_scale_draw). The move
+ *  is a generalised-Gibbs step of the JOINT posterior pi(theta, b | r) along the orbit of a group acting on (theta, b) (Liu and Sabatti
+ *  2000; Haar measure d ls), so it leaves pi invariant wherever (theta, b) is a draw from pi; after update_B the pair (theta, b) is
+ *  such a draw (b-integrated sweep: pi_m-invariant on theta; b | theta: restores the joint), and Sigma | b, atoms afterwards is a
+ *  Gibbs step of the joint. The b-integrated moves of cdp_sweep (0m, 1, 1b, 2, 3, 5, 6) read neither b nor the moved state.
+ *  neg (Geweke negative controls only; never set by cdp_control()): 1 omits the (p(p+1) - 2) ls term; 4 leaves b unmoved (the moved
+ *  b is not written back, everything else is).
+ */
+struct cdp_orbit_b_tgt {
+  arma::mat Yt, Sigma; arma::vec w; double lambda = 1.0; cdp_smix_prior pr; double c0 = 0, c_rm = 0, c_rf = 0, c_mm = 0, c_mf = 0, c_ff = 0, is2 = 1.0; int jac = 1;
+  arma::mat Yt2, Sig2; double lam2 = NAN, r2 = NAN;   // the image of the last evaluation
+  double rss(double r, double s) const { return c0 - 2.0 * r * c_rm - 2.0 * s * c_rf + r * r * c_mm + 2.0 * r * s * c_mf + s * s * c_ff; }
+  double operator()(double ls){
+    if(!cdp_smix_map(Yt, w, Sigma, lambda, ls, Yt2, Sig2, lam2, &r2)) return -INFINITY;
+    double lp; try{ lp = cdp_smix_lprior(Sig2, lam2, pr); }catch(...){ return -INFINITY; }
+    if(!std::isfinite(lp)) return -INFINITY;
+    const double v = lp + (jac ? (Yt.n_cols * (Yt.n_cols + 1.0) - 2.0) * ls : 0.0) - 0.5 * is2 * rss(std::sqrt(r2), std::exp(ls));
+    return std::isfinite(v) ? v : -INFINITY;
+  }
+  double at0() const { return cdp_smix_lprior(Sigma, lambda, pr) - 0.5 * is2 * rss(1.0, 1.0); }   // the target at the current point
+};
+// the six coefficients of RSS(r, s) from the per-subject sums of U, the centred atoms eta, the allocations cl and b (N x p)
+inline void cdp_orbit_b_coef(const cdp_gunits& U, const arma::mat& eta, const int* clp, const arma::mat& Bm, cdp_orbit_b_tgt& T){
+  const int p = U.p; const long N = U.N;
+  T.c0 = T.c_rm = T.c_rf = T.c_mm = T.c_mf = T.c_ff = 0.0; T.is2 = 1.0 / (U.sigma * U.sigma);
+  std::vector<double> m(p), e(p), Gm(p), Ge(p);
+  for(long s = 0; s < N; ++s){
+    if(U.nrow[s] == 0.0) continue;
+    const int c = clp[s]; const double* Gs = &U.G[(size_t)s * p * p]; const double* hs = &U.h[(size_t)s * p];
+    for(int j = 0; j < p; ++j){ m[j] = eta(c, j); e[j] = Bm(s, j) - eta(c, j); }
+    for(int j = 0; j < p; ++j){ double gm = 0.0, ge = 0.0; for(int k = 0; k < p; ++k){ gm += Gs[j + k * p] * m[k]; ge += Gs[j + k * p] * e[k]; } Gm[j] = gm; Ge[j] = ge; }
+    for(int j = 0; j < p; ++j){ T.c_rm += m[j] * hs[j]; T.c_rf += e[j] * hs[j]; T.c_mm += m[j] * Gm[j]; T.c_mf += m[j] * Ge[j]; T.c_ff += e[j] * Ge[j]; }
+    T.c0 += U.rr[s];
+  }
+}
+// the move on the CDP state tau (y, y_raw, samples, lambda, Sigma written) and b (Bm, N x p, written in place); diag_sslice_neval, diag_sslice_ls
+inline Rcpp::List cdp_orbit_b_slice(const cdp_gunits& U, Rcpp::List tau, arma::mat& Bm, const cdp_opts& O){
+  using namespace Rcpp;
+  List parameters = tau["parameters"];
+  const int p = U.p; const long N = U.N;
+  if(parameters.containsElementNamed("sd")) stop("CDP orbit move with b: the random-effects block has a matrix scale");
+  if(as<int>(parameters["p"]) != p) stop("CDP orbit move with b: the dimension of the units does not match the state");
+  if((long)Bm.n_rows != N || (int)Bm.n_cols != p) stop("CDP orbit move with b: b must be N x p");
+  IntegerVector cluster = tau["cluster"]; const int* clp = cluster.begin();
+  if((long)cluster.size() != N) stop("CDP orbit move with b: the allocation vector must have one entry per subject");
+  NumericMatrix y_r = tau["y"]; const int H = y_r.nrow(); CharacterVector p_names = rownames(y_r);
+  cdp_orbit_b_tgt T;
+  T.Yt = as<arma::mat>(as<NumericMatrix>(tau["y_raw"])); T.w = as<arma::vec>(as<NumericVector>(tau["pi"]));
+  T.Sigma = as<arma::mat>(as<NumericMatrix>(tau["Sigma"])); T.lambda = tau["lambda"];
+  T.pr.uni = false; T.pr.a = parameters["a"]; T.pr.b = parameters["b"]; T.pr.d = parameters["d"]; T.pr.Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"]));
+  const int neg = (int)O.neg; T.jac = (neg == 1) ? 0 : 1;
+  const arma::mat eta = T.Yt.each_row() - T.w.t() * T.Yt;
+  const double S = arma::accu(T.w.t() * (eta % eta));
+  int neval = 0; double ls = 0.0;
+  if(H > 1 && S > 0.0){
+    cdp_orbit_b_coef(U, eta, clp, Bm, T);
+    const double g0 = T.at0();
+    if(std::isfinite(g0)){
+      double g1 = g0;
+      ls = cdp_slice_stepout(0.0, g0, 1.0, T, neval, &g1, neg != 3);
+      if(neval > 0){   // the last evaluation was at ls: (Yt2, Sig2, lam2, r2) are the new state
+        const double s = std::exp(ls);
+        const arma::mat eta2 = T.Yt2.each_row() - T.w.t() * T.Yt2;   // = r eta up to rounding
+        if(neg != 4) for(long i = 0; i < N; ++i){ const int c = clp[i]; for(int j = 0; j < p; ++j) Bm(i, j) = eta2(c, j) + s * (Bm(i, j) - eta(c, j)); }
+        NumericMatrix y_out(H, p), yraw_out(H, p), samples(N, p);
+        for(int j = 0; j < p; ++j) for(int h = 0; h < H; ++h){ y_out(h, j) = eta2(h, j); yraw_out(h, j) = T.Yt2(h, j); }
+        for(long i = 0; i < N; ++i){ const int c = clp[i]; for(int j = 0; j < p; ++j) samples(i, j) = eta2(c, j); }
+        rownames(y_out) = p_names; rownames(yraw_out) = p_names;
+        { SEXP sold = tau["samples"]; Rf_setAttrib(samples, R_DimNamesSymbol, Rf_getAttrib(sold, R_DimNamesSymbol)); }
+        NumericMatrix covariance = wrap(T.Sig2);
+        tau["y"] = y_out; tau["y_raw"] = yraw_out; tau["samples"] = samples; tau["lambda"] = T.lam2; parameters["lambda"] = T.lam2;
+        tau["Sigma"] = covariance; parameters["Sigma"] = covariance; tau["parameters"] = parameters;
+      }else ls = 0.0;
+    }
+  }
+  tau["diag_sslice_neval"] = (double)neval; tau["diag_sslice_ls"] = ls; tau["diag_sslice_b"] = 1.0;
+  return tau;
+}
+/*
+ *  Shape orbits of the random-effects block with b carried along (cdp_control smix_slice = 3 = 2 plus the shape generators; agent
+ *  reshape, 2026-10-20; derivation and checks: cdpfix/unify/reshape/DERIVATION_reshape.md). The scalar orbit above rescales Sigma; the
+ *  shape of Sigma is moved along the one-parameter subgroups generated by a basis E_1..E_K of the traceless symmetric p x p matrices
+ *  (K = p(p+1)/2 - 1; p = 2: E_1 = diag(1, -1), E_2 = [[0, 1], [1, 0]]; general p: the p - 1 matrices e_j e_j' - e_{j+1} e_{j+1}', then
+ *  the p(p-1)/2 matrices e_j e_k' + e_k e_j', j < k; cdp_shape_generators). For A = exp(delta E_k):
+ *      T_delta:  Sigma -> A Sigma A',   b_s -> eta_{C_s} + A (b_s - eta_{C_s}) for every subject;   Yt, lambda, C, V, M unchanged.
+ *  A is symmetric, det A = exp(delta tr E_k) = 1 and A_{d1} A_{d2} = A_{d1 + d2}: a one-parameter group action defined for every real
+ *  delta. The Jacobian of the map on (vech Sigma, vec Yt, lambda, vec b) is |det A|^{p+1} |det A|^N = 1, and the b prior
+ *  prod_s N_p(A e_s; 0, A Sigma A') = |det A|^{-N} prod_s N_p(e_s; 0, Sigma) is unchanged. The hidden atoms are NOT moved but their
+ *  prior scale lambda Sigma is, so the atom prior prod_h N_p(Yt_h; 0, lambda A Sigma A') does change and is kept. Hence the 1-D density
+ *  of delta along the orbit (Haar measure d delta) is
+ *      g_k(delta) = log p_IW(A Sigma A') + sum_h log N_p(Yt_h; 0, lambda A Sigma A') - RSS(A) / (2 sigma^2) + const,
+ *      RSS(A) = sum_s |r_s - Z_s eta_{C_s} - Z_s A e_s|^2 = c_0 - 2 tr(A K_1) + vec(A)' K_2 vec(A),
+ *      c_0 = sum_s |r_s - Z_s eta_{C_s}|^2,   K_1 = sum_s e_s (h_s - G_s eta_{C_s})',   K_2 = sum_s (e_s e_s') (x) G_s   (p^2 x p^2),
+ *  a quadratic in the entries of A whose coefficients come from the per-subject sums of cdp_gunits in one pass (cdp_shape_coef); every
+ *  evaluation is then O(p^4) plus two densities. delta is drawn by ONE slice-sampling update per generator per sweep (cdp_slice_stepout,
+ *  width 1, shrinkage; the domain is all of R and every slice is bounded: tr(Psi (A Sigma A')^-1) -> infinity as |delta| -> infinity
+ *  while the other two terms are bounded above). Placement: after the scalar orbit with b (cdp_orbit_b_slice), before Sigma | b,
+ *  atoms. Each generator's update is a generalised-Gibbs step of the joint posterior along the orbit of a group acting on (Sigma, b)
+ *  and leaves it invariant on its own, so the order of the generators (and of the scalar orbit) does not affect exactness; the
+ *  coefficients are recomputed for every generator because b moves between them. p = 1: no generator, nothing is done.
+ *  neg (test harness only; never set by cdp_control()): 5 omits the IW term; 6 leaves b unmoved (the moved b not written back; NOT
+ *  detectable by construction: the move then changes Sigma alone and the Sigma | b draw that follows erases it, so the composition stays
+ *  exact); 7 omits the atom-prior term (the density without it is NOT the correct one: negative control); 8 skips the scalar orbit
+ *  (shape generators only); 9 reverses the order of the generators (8 and 9 are valid samplers: order checks); 10 moves b with A^-1
+ *  instead of A (a wrong coupling of b to the moved Sigma: negative control).
+ */
+inline std::vector<arma::mat> cdp_shape_generators(int p){
+  std::vector<arma::mat> E;
+  for(int j = 0; j + 1 < p; ++j){ arma::mat M(p, p, arma::fill::zeros); M(j, j) = 1.0; M(j + 1, j + 1) = -1.0; E.push_back(M); }
+  for(int j = 0; j < p; ++j) for(int k = j + 1; k < p; ++k){ arma::mat M(p, p, arma::fill::zeros); M(j, k) = 1.0; M(k, j) = 1.0; E.push_back(M); }
+  return E;
+}
+struct cdp_shape_tgt {
+  arma::mat Sigma, M;                      // the current Sigma; M = Yt'Yt / lambda (the atom-prior quadratic form)
+  cdp_smix_prior pr; double H = 0.0;
+  arma::mat V; arma::vec lam;              // the generator E = V diag(lam) V'
+  double c0 = 0.0; arma::mat K1, K2; double is2 = 1.0;
+  int omit_iw = 0, omit_atoms = 0;
+  arma::mat A, Sig2;                       // the image of the last evaluation
+  void set_gen(const arma::mat& E){ arma::eig_sym(lam, V, E); }
+  arma::mat expA(double delta) const { return V * arma::diagmat(arma::exp(delta * lam)) * V.t(); }
+  double rss(const arma::mat& Am) const { const arma::vec a = arma::vectorise(Am); return c0 - 2.0 * arma::accu(Am % K1.t()) + arma::as_scalar(a.t() * K2 * a); }
+  double lp_at(const arma::mat& S2) const {   // log p_IW(S2) + sum_h log N_p(Yt_h; 0, lambda S2) up to constants (the lambda-only terms are constant)
+    double out = 0.0;
+    if(!omit_iw) out += cdp_lpSigma(S2, false, 0.0, 0.0, pr.d, pr.Psi);
+    if(!omit_atoms){ double ld, sg; arma::log_det(ld, sg, S2); if(!(sg > 0.0) || !std::isfinite(ld)) return -INFINITY; out += -0.5 * H * ld - 0.5 * arma::trace(arma::inv_sympd(S2) * M); }
+    return out;
+  }
+  double operator()(double delta){
+    A = expA(delta); Sig2 = A * Sigma * A.t(); Sig2 = 0.5 * (Sig2 + Sig2.t());
+    double lp; try{ lp = lp_at(Sig2); }catch(...){ return -INFINITY; }
+    if(!std::isfinite(lp)) return -INFINITY;
+    const double v = lp - 0.5 * is2 * rss(A);
+    return std::isfinite(v) ? v : -INFINITY;
+  }
+  double at0(){ A.eye(Sigma.n_rows, Sigma.n_rows); Sig2 = Sigma; double lp; try{ lp = lp_at(Sigma); }catch(...){ return -INFINITY; }
+    if(!std::isfinite(lp)) return -INFINITY; const double v = lp - 0.5 * is2 * rss(A); return std::isfinite(v) ? v : -INFINITY; }
+};
+// the coefficients c_0, K_1, K_2 of RSS(A) from the per-subject sums of U, the centred atoms eta, the allocations cl and b (N x p)
+inline void cdp_shape_coef(const cdp_gunits& U, const arma::mat& eta, const int* clp, const arma::mat& Bm, cdp_shape_tgt& T){
+  const int p = U.p; const long N = U.N;
+  T.c0 = 0.0; T.K1.zeros(p, p); T.K2.zeros(p * p, p * p); T.is2 = 1.0 / (U.sigma * U.sigma);
+  arma::mat G(p, p); arma::vec h(p), m(p), e(p), v(p), Gm(p);
+  for(long s = 0; s < N; ++s){
+    if(U.nrow[s] == 0.0) continue;
+    const int c = clp[s]; const double* Gs = &U.G[(size_t)s * p * p]; const double* hs = &U.h[(size_t)s * p];
+    for(int j = 0; j < p; ++j){ h(j) = hs[j]; m(j) = eta(c, j); e(j) = Bm(s, j) - eta(c, j); for(int k = 0; k < p; ++k) G(j, k) = Gs[j + k * p]; }
+    Gm = G * m; v = h - Gm;
+    T.c0 += U.rr[s] - 2.0 * arma::dot(m, h) + arma::dot(m, Gm);
+    T.K1 += e * v.t();
+    T.K2 += arma::kron(e * e.t(), G);
+  }
+}
+// one slice update per generator on the CDP state tau (Sigma written) and b (Bm, written in place); diag_shape_neval, diag_shape_delta (per generator)
+inline Rcpp::List cdp_shape_slice(const cdp_gunits& U, Rcpp::List tau, arma::mat& Bm, const cdp_opts& O){
+  using namespace Rcpp;
+  List parameters = tau["parameters"];
+  const int p = U.p; const long N = U.N;
+  if(parameters.containsElementNamed("sd")) stop("CDP shape move with b: the random-effects block has a matrix scale");
+  if(as<int>(parameters["p"]) != p) stop("CDP shape move with b: the dimension of the units does not match the state");
+  if((long)Bm.n_rows != N || (int)Bm.n_cols != p) stop("CDP shape move with b: b must be N x p");
+  IntegerVector cluster = tau["cluster"]; const int* clp = cluster.begin();
+  if((long)cluster.size() != N) stop("CDP shape move with b: the allocation vector must have one entry per subject");
+  const std::vector<arma::mat> E = cdp_shape_generators(p); const int K = (int)E.size();
+  NumericVector nev(K), del(K);
+  if(K > 0){
+    const arma::mat Yt = as<arma::mat>(as<NumericMatrix>(tau["y_raw"])); const arma::vec w = as<arma::vec>(as<NumericVector>(tau["pi"]));
+    const arma::mat eta = Yt.each_row() - w.t() * Yt;   // the centred atoms (= tau["y"] up to rounding)
+    arma::mat Sigma = as<arma::mat>(as<NumericMatrix>(tau["Sigma"])); const double lambda = tau["lambda"]; const int H = Yt.n_rows;
+    const int neg = (int)O.neg;
+    cdp_shape_tgt T; T.pr.uni = false; T.pr.d = parameters["d"]; T.pr.Psi = as<arma::mat>(as<NumericMatrix>(parameters["Psi"]));
+    T.H = (double)H; T.M = (Yt.t() * Yt) / lambda; T.omit_iw = (neg == 5) ? 1 : 0; T.omit_atoms = (neg == 7) ? 1 : 0;
+    bool moved = false; arma::vec e(p);
+    for(int kk = 0; kk < K; ++kk){
+      const int k = (neg == 9) ? K - 1 - kk : kk;
+      T.Sigma = Sigma; T.set_gen(E[k]);
+      cdp_shape_coef(U, eta, clp, Bm, T);
+      const double g0 = T.at0(); int neval = 0; double delta = 0.0;
+      if(std::isfinite(g0)){
+        double g1 = g0;
+        delta = cdp_slice_stepout(0.0, g0, 1.0, T, neval, &g1, true);
+        if(neval > 0){   // the last evaluation was at delta: (T.A, T.Sig2) are the new state
+          const arma::mat A = (neg == 10) ? T.expA(-delta) : T.A; Sigma = T.Sig2; moved = true;
+          if(neg != 6) for(long i = 0; i < N; ++i){ const int c = clp[i]; for(int j = 0; j < p; ++j) e(j) = Bm(i, j) - eta(c, j); const arma::vec Ae = A * e; for(int j = 0; j < p; ++j) Bm(i, j) = eta(c, j) + Ae(j); }
+        }else delta = 0.0;
+      }
+      nev[k] = (double)neval; del[k] = delta;
+    }
+    if(moved){ NumericMatrix covariance = wrap(Sigma); tau["Sigma"] = covariance; parameters["Sigma"] = covariance; tau["parameters"] = parameters; }
+  }
+  tau["diag_shape_neval"] = nev; tau["diag_shape_delta"] = del;
+  return tau;
+}
+// the random-effects block's entry (smix_slice >= 2 only; otherwise B_tau is returned unchanged and no random number is drawn):
+// r, Z, row_sub, nsub, sigma as in cdp_update_re; B (nsub x d) is updated in place. Called after update_B, before cdp_scale_draw.
+// smix_slice = 2: the scalar orbit with b (cdp_orbit_b_slice); 3: the scalar orbit, then the shape generators (cdp_shape_slice).
+inline Rcpp::List cdp_orbit_b(const Rcpp::NumericVector& r, const Rcpp::NumericMatrix& Z, const std::vector<int>& row_sub, int nsub, double sigma,
+                              Rcpp::List B_tau, Rcpp::NumericMatrix& B){
+  const cdp_opts O = cdp_read_opts(Rcpp::List(B_tau["parameters"]));
+  if((int)O.smix_slice < 2) return B_tau;
+  cdp_gunits units; units.init(r.begin(), Z, row_sub, nsub, sigma);
+  arma::mat Bm = Rcpp::as<arma::mat>(B);
+  if(!((int)O.smix_slice >= 3 && (int)O.neg == 8)) B_tau = cdp_orbit_b_slice(units, B_tau, Bm, O);
+  if((int)O.smix_slice >= 3) B_tau = cdp_shape_slice(units, B_tau, Bm, O);
+  for(int s = 0; s < nsub; ++s) for(int j = 0; j < units.p; ++j) B(s, j) = Bm(s, j);
+  return B_tau;
+}
+
+/*
+ *  Move R (double-CDP model: residual CDP and random-effects CDP both on; rew/final/DERIVATION.md sec. 5), once per sweep after
+ *  b and Sigma have been drawn. Coordinates (C_s, e_s, k): b_s = eta_{C_s} + e_s, k_j = residual-CDP allocation of row j with
+ *  centred residual atom eta^r_{k_j}. Given e_s and everything else, (C_s, k_{rows of s}) has the joint conditional
+ *      p(C_s = h, k) prop. to w_h prod_j pi_{k_j} N(y0_j - z_j'(eta_h + e_s); eta^r_{k_j}, sigma^2),  y0 = y - f,
+ *  and summing the k_j out:  P(C_s = h | e_s) prop. to w_h prod_j m(y0_j - z_j'(eta_h + e_s)),  m(x) = sum_k pi_k N(x; eta^r_k, sigma^2).
+ *  Per subject: one independence proposal h' ~ w, accepted with prod_j m(x_j(h')) / prod_j m(x_j(C_s)) (w_h cancels against the
+ *  proposal), b_s = eta_{C_s} + e_s; then k_j | b_s ~ P(k_j = k) prop. to pi_k N(y0_j - z_j'b_s; eta^r_k, sigma^2) for its rows.
+ *  One uniform per subject (the proposal), one for the acceptance when h' differs, one per row. Subjects are conditionally
+ *  independent given e, so the sweep in order is a valid scan; the residual-CDP parameters are not changed.
+ */
+struct cdp_resmix { arma::vec lpi, eta; double sigma = 1.0; int neg = 0; };   // the residual CDP: log weights, centred atoms, scale (neg: test harness only, never set by the package)
+inline double cdp_resmix_lm(double x, const cdp_resmix& X, double* __restrict buf){   // log sum_k pi_k exp(-(x - eta_k)^2 / (2 sigma^2))
+  const int K = X.eta.n_elem; const double c = 0.5 / (X.sigma * X.sigma); const double* __restrict et = X.eta.memptr(); const double* __restrict lp = X.lpi.memptr();
+  const bool nw = (X.neg == 2); double mx = -INFINITY;
+  for(int k = 0; k < K; ++k){ const double dd = x - et[k]; buf[k] = (nw ? 0.0 : lp[k]) - c * dd * dd; }
+  for(int k = 0; k < K; ++k) mx = (buf[k] > mx) ? buf[k] : mx;
+  double sm = 0.0; for(int k = 0; k < K; ++k) sm += cdp_exp_neg1(buf[k] - mx);
+  return mx + std::log(sm);
+}
+// B_tau: the random-effects CDP state (cluster, samples updated); Bm: b (nsub x d, updated); y0: y - f per row; Z; sub_rows: rows of
+// every subject; kcl / eta_row: residual allocation and centred residual atom of every row (updated). Returns the number of subjects moved.
+inline int cdp_move_R_sweep(Rcpp::List B_tau, arma::mat& Bm, const double* y0, const Rcpp::NumericMatrix& Z, const std::vector<std::vector<long>>& sub_rows,
+                            const cdp_resmix& X, Rcpp::IntegerVector& kcl, Rcpp::NumericVector& eta_row, int* kmoved = nullptr){
+  const arma::mat y = Rcpp::as<arma::mat>(Rcpp::as<Rcpp::NumericMatrix>(B_tau["y"]));
+  const arma::vec w = Rcpp::as<arma::vec>(Rcpp::as<Rcpp::NumericVector>(B_tau["pi"]));
+  Rcpp::IntegerVector cl = Rcpp::clone(Rcpp::as<Rcpp::IntegerVector>(B_tau["cluster"]));
+  const int H = y.n_rows, ns = Bm.n_rows, d = y.n_cols, K = X.eta.n_elem;
+  const double c = 0.5 / (X.sigma * X.sigma);
+  std::vector<double> p(K), buf(K); arma::vec e(d), b(d); const double cum_w = arma::accu(w);
+  int moved = 0, km = 0;
+  for(int s = 0; s < ns; ++s){
+    const std::vector<long>& rows = sub_rows[s];
+    for(int j = 0; j < d; ++j) e(j) = Bm(s, j) - y(cl[s], j);
+    auto Lh = [&](int h){ double l = 0.0; for(long i : rows){ double zb = 0.0; for(int j = 0; j < d; ++j) zb += Z(i, j) * (y(h, j) + e(j)); l += cdp_resmix_lm(y0[i] - zb, X, buf.data()); } return l; };
+    int sel = cl[s];
+    { const double u = R::unif_rand(); int hp = H - 1; double cum = 0.0;
+      for(int h = 0; h < H; ++h){ cum += w(h); if(u * cum_w <= cum){ hp = h; break; } }
+      if(hp != sel && std::log(R::unif_rand()) < Lh(hp) - Lh(sel)) sel = hp; }
+    if(sel != cl[s]){ cl[s] = sel; ++moved; }
+    for(int j = 0; j < d; ++j){ b(j) = y(sel, j) + e(j); Bm(s, j) = b(j); }
+    if(X.neg == 1) continue;
+    for(long i : rows){
+      double zb = 0.0; for(int j = 0; j < d; ++j) zb += Z(i, j) * b(j);
+      const double x = y0[i] - zb; double m2 = -INFINITY;
+      for(int k = 0; k < K; ++k){ const double dd = x - X.eta(k); buf[k] = X.lpi(k) - c * dd * dd; if(buf[k] > m2) m2 = buf[k]; }
+      double s2 = 0.0; for(int k = 0; k < K; ++k){ p[k] = std::exp(buf[k] - m2); s2 += p[k]; }
+      const double u2 = R::unif_rand() * s2; int kk = K - 1; double c2 = 0.0;
+      for(int k = 0; k < K; ++k){ c2 += p[k]; if(u2 <= c2){ kk = k; break; } }
+      if(kk != kcl[i]) ++km;
+      kcl[i] = kk; eta_row[i] = X.eta(kk);
+    }
+  }
+  arma::mat Mu(ns, d); for(int s = 0; s < ns; ++s) Mu.row(s) = y.row(cl[s]);
+  Rcpp::NumericMatrix M2 = Rcpp::wrap(Mu); { SEXP sold = B_tau["samples"]; Rf_setAttrib(M2, R_DimNamesSymbol, Rf_getAttrib(sold, R_DimNamesSymbol)); }
+  B_tau["cluster"] = cl; B_tau["samples"] = M2;
+  if(kmoved) *kmoved = km;
+  return moved;
+}
 
 // store the CDP settings (the cdp_control argument of the R functions, a named list) in a CDP state: parameters$cdp
 inline void cdp_attach(Rcpp::List& state, const Rcpp::Nullable<Rcpp::List>& cdp_control){
@@ -1934,3 +2359,4 @@ NumericMatrix test_dp_assign_prob_mv(NumericMatrix X, NumericMatrix atoms, Numer
 }
 
 
+#endif
