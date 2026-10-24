@@ -22,7 +22,7 @@ LinkingTo: Rcpp, RcppArmadillo, RcppDist, RcppProgress, pg
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.3.3
 SystemRequirements: GNU make
-Suggests: knitr, rmarkdown, mitml
+Suggests: knitr, rmarkdown, mitml, posterior
 VignetteBuilder: knitr
 NeedsCompilation: yes
 Packaged: 2024-12-10 23:44:22 UTC; jz3138
