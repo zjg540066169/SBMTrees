@@ -92,9 +92,6 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
   }
 
   bart_model* tree = new bart_model(X_obs, Y_lat - tau_samples, 100L, false, false, false, ntrees, R_NilValue, k);
-  // leaf prior scale from the range of the response alone (as in bmtrees.h)
-  if(max(Y_lat) > min(Y_lat))
-    tree->set_leaf_scale(max(Y_lat) - min(Y_lat), k);
   if(binary)
     tree->update(1, 50, 50, 1, false, 10L);
   else

@@ -324,13 +324,6 @@ public:
     bm.setdata(p, n, this->ix, this->iy, nc);
   };
 
-  // leaf prior scale from the range of a given response, tau = range / (2 k sqrt(ntrees)) (replaces the value set by the
-  // constructor from its training response)
-  void set_leaf_scale(double range, double k){
-    tau = range / (2 * k * sqrt((double)ntrees));
-    bm.settau(tau);
-  };
-
   List update(long nburn, long npost, int skip, bool verbose = false, long print_every = 100L){
     return update(this->sigma, nburn, npost, skip, verbose, print_every);
   };

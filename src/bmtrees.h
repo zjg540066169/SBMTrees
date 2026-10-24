@@ -70,10 +70,6 @@ public:
     tree = nullptr;
     if(train){
       tree = new bart_model(this->X, this->Y - re - tau_samples, 100L, false, false, false,  ntrees, R_NilValue, k);
-      // leaf prior scale from the range of the response alone (not of Y minus the random initial residual atoms), so that
-      // k has the same meaning in every model
-      if(max(this->Y) > min(this->Y))
-        tree->set_leaf_scale(max(this->Y) - min(this->Y), k);
       if(binary){
         tree -> update(1, 50, 50, 1, false, 10L);
       }else
