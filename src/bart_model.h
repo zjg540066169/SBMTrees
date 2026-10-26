@@ -210,6 +210,7 @@ private:
   double lambda;
 
   List tree_object;
+  long nd_last = 0;   // number of tree draws held in tree_object (set by update() and finalize_update())
 
   arn gen;
   bart bm;
@@ -342,6 +343,7 @@ public:
     std::stringstream treess;
     treess.precision(10);
     treess << npost / skip << " " << ntrees << " " << p << endl;
+    this->nd_last = npost / skip;
 
     std::vector<double> ivarprb (p, 0.);
     std::vector<size_t> ivarcnt (p, 0);
@@ -472,6 +474,7 @@ public:
     ret["yhat.train.mean"] = trmean;
     ret["sigma"] = NumericVector::create(this->sigma);
     this->tree_object = ret;
+    this->nd_last = 1;
     return trmean;
   }
 
@@ -525,6 +528,17 @@ public:
 
     // Use transpose clone for safety
     NumericMatrix X = transpose(as<NumericMatrix>(clone(x_predict)));
+
+    // One draw (every update inside the samplers): it is the current state of bm, so predict from the trees in memory instead of
+    // parsing the text of tree_object (same splits; leaf values without the 10-digit rounding of the text).
+    if(this->nd_last == 1){
+      const size_t np = X.ncol();
+      std::vector<double> fp(np);
+      bm.predict((size_t)X.nrow(), np, &X[0], &fp[0]);
+      NumericMatrix predict_y(1, np);
+      for(size_t i = 0; i < np; i++) predict_y(0, i) = fp[i] + this->fmean;
+      return predict_y;
+    }
 
     // Assumes cpwbart (Parallel Predict) is available from headers
     NumericMatrix predict_y = cpwbart(this->tree_object["treedraws"], X, verbose);
