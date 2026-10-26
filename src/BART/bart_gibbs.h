@@ -1,5 +1,5 @@
 /*
- *  Gibbs update of the splitting rules of the BART trees (Gaussian leaves).
+ *  Update of the splitting rules of the BART trees (Gaussian leaves).
  *
  *  Target: the law the grow/prune step bd() keeps invariant (aug = false),
  *    pi(T) prop prod_{internal d} PG(d) s_{v_d} / N_d(v_d)  x  prod_{leaves l} (1 - PG(l))  x  prod_l m(r_l)  x  1{every leaf >= 5 obs},
@@ -7,9 +7,12 @@
  *  admissible cutpoints of v in d's region; s = split probabilities; m(r_l) = marginal likelihood of the partial residuals of leaf l
  *  with the leaf value mu_l ~ N(0, tau^2) integrated out.
  *
- *  After the grow/prune step of a tree, every internal node of the tree is visited once (pre-order) and its rule (v, c) is drawn from
- *  its full conditional given the topology, the other rules and sigma, with the leaf values integrated out (a Gibbs version of the
- *  CHANGE move of Chipman, George and McCulloch 1998). The leaf values are then drawn by drmu() as after bd(). No tuning constant.
+ *  After the grow/prune step of a tree, every internal node of the tree is visited once (pre-order) and its rule (v, c) is updated given
+ *  the topology, the other rules and sigma, with the leaf values integrated out (a variant of the CHANGE move of Chipman, George and
+ *  McCulloch 1998). The variable by Metropolis-Hastings, the cutpoint by Gibbs: a new variable v' ~ s is accepted with probability
+ *  min{1, M(v')/M(v)}, M(u) = sum_c w(u, c) / s_u (w = the full-conditional weight of the rule (u, c)), i.e. an independence MH step
+ *  for the marginal P(v) prop s_v M(v) with proposal s; the cutpoint is then drawn from its full conditional given the variable. Two
+ *  variables per node, so the cost does not grow with p. No tuning constant. The leaf values are then drawn by drmu() as after bd().
  *  Called by bart::draw() for every tree in every sweep, between the grow/prune step bd() and the leaf draw drmu().
  */
 #ifndef GUARD_bart_gibbs_h
@@ -97,7 +100,7 @@ struct Route {
   }
 };
 
-// working storage of the Gibbs update, kept across trees and sweeps
+// working storage of the split-rule update, kept across trees and sweeps
 struct GibbsWork {
   LhTab lt; Route Rt;
   std::vector<int> la, ra; std::vector<double> H, S, lw, w, lq; std::vector<size_t> cv, cc; tree::npv all, bl, br;
@@ -113,8 +116,9 @@ struct GibbsWork {
 // left under (v, c) iff kidx[i p + v] <= c. The leaf statistics of all cutpoints of every v follow from prefix sums of one histogram
 // pass over the region. Only the rules on v of the nodes below eta depend on eta's rule, so the other admissibility checks, the N_d of
 // the descendants that do not split on v and the (1 - PG_l) factors are computed once per node. lq[g] = log(1 - PG(Rt.bots[g])).
+// Only the variables in vars (ascending) are evaluated: the current and the proposed variable.
 inline void rule_weights(tree::tree_p eta, size_t g0, size_t nl, size_t nb, xinfo& xi, dinfo& di, std::vector<double>& pv,
-                         const int* kidx, GibbsWork& gw)
+                         const int* kidx, GibbsWork& gw, const std::vector<size_t>& vars)
 {
   const size_t p = pv.size();
   tree::tree_p TL = eta->getl(), TR = eta->getr();
@@ -139,10 +143,11 @@ inline void rule_weights(tree::tree_p eta, size_t g0, size_t nl, size_t nb, xinf
   std::vector<size_t> w1(nb, p), w2(nb, p);
   for(size_t a = 0; a < nb; a++) for(size_t u = 0; u < p && w2[a] == p; u++) { int Ls, Us; rg_skip(Rt.bots[g0 + a], u, eta, xi, Ls, Us);
     if(Us >= Ls) { if(w1[a] == p) w1[a] = u; else w2[a] = u; } }
-  std::vector<int> L(p), U(p); for(size_t u = 0; u < p; u++) ncut(eta, u, xi, &L[u], &U[u]);
+  std::vector<int> L(p), U(p); for(size_t q = 0; q < vars.size(); q++) ncut(eta, vars[q], xi, &L[vars[q]], &U[vars[q]]);
   // the factors that do not depend on c, for every variable v that eta can split on (summed in the order of the c loop below)
   std::vector<size_t> av, nc1, dvi, dvo(1, 0), lna, lno(1, 0); std::vector<int> lnL, lnU; std::vector<double> acst; size_t ncmax = 0;
-  for(size_t v = 0; v < p; v++) {
+  for(size_t q0 = 0; q0 < vars.size(); q0++) {
+    const size_t v = vars[q0];
     if(U[v] < L[v]) continue;
     double cst = std::log(pv[v]) - std::log((double)(U[v] - L[v] + 1));
     bool okv = true; const size_t d0 = dvi.size();
@@ -197,9 +202,19 @@ inline void rule_weights(tree::tree_p eta, size_t g0, size_t nl, size_t nb, xinf
   lw.resize(nw); cv.resize(nw); cc.resize(nw);
 }
 
-// Gibbs scan over every internal node of the tree (pre-order): each rule is drawn from rule_weights; the routing of eta's region is
-// updated after each draw. The scan keeps the topology, so the set of internal nodes is the same throughout. No tuning constant.
-// gw.lt must be set for the current sigma and tau. Counters: stat[6] draws, stat[7] draws that changed the rule.
+// log sum_k exp(lw_k - ls) over the entries of variable u (-inf if u has none)
+inline double log_m(const std::vector<double>& lw, const std::vector<size_t>& cv, size_t u, double ls)
+{
+  double mx = -std::numeric_limits<double>::infinity();
+  for(size_t k = 0; k < lw.size(); k++) if(cv[k] == u && lw[k] > mx) mx = lw[k];
+  if(!(mx > -std::numeric_limits<double>::infinity())) return mx;
+  double s = 0.0; for(size_t k = 0; k < lw.size(); k++) if(cv[k] == u) s += std::exp(lw[k] - mx);
+  return mx + std::log(s) - ls;
+}
+
+// Scan over every internal node of the tree (pre-order): each rule is updated by the move of the header (MH variable + Gibbs cutpoint);
+// the routing of eta's region is updated after each change. The scan keeps the topology, so the set of internal nodes is the same
+// throughout. gw.lt must be set for the current sigma and tau. Counters: stat[6] updates, stat[7] updates that changed the rule.
 inline void gibbs_all(tree& x, xinfo& xi, dinfo& di, pinfo& pi, std::vector<size_t>& nv, std::vector<double>& pv,
                       const int* kidx, GibbsWork& gw, rn& gen, long* stat)
 {
@@ -209,17 +224,28 @@ inline void gibbs_all(tree& x, xinfo& xi, dinfo& di, pinfo& pi, std::vector<size
   for(size_t g = 0; g < gw.lq.size(); g++) { double pg = pi.alpha/std::pow(1.0 + Rt.bots[g]->depth(), pi.mybeta); gw.lq[g] = std::log1p(-pg); }
   gw.all.clear(); x.getnodes(gw.all);
   const size_t p = pv.size();
+  std::vector<size_t> vars;
   for(size_t a = 0; a < gw.all.size(); a++) {
     tree::tree_p eta = gw.all[a];
     if(eta->getl() == 0) continue;
     gw.bl.clear(); gw.br.clear(); eta->getl()->getbots(gw.bl); eta->getr()->getbots(gw.br);
     const size_t nl = gw.bl.size(), nb = nl + gw.br.size(), g0 = Rt.pos(gw.bl[0], 0);
-    rule_weights(eta, g0, nl, nb, xi, di, pv, kidx, gw);
     const std::vector<double>& lw = gw.lw;
+    // variable: v' ~ s, accepted with probability min{1, M(v')/M(v)}; cutpoint: full conditional given the variable
+    const size_t v0 = eta->getv(), vp = draw_w(pv, gen);
+    vars.clear(); vars.push_back(std::min(v0, vp)); if(vp != v0) vars.push_back(std::max(v0, vp));
+    rule_weights(eta, g0, nl, nb, xi, di, pv, kidx, gw, vars);
     if(lw.empty()) continue;
-    double mx = lw[0]; for(size_t k = 1; k < lw.size(); k++) if(lw[k] > mx) mx = lw[k];
-    gw.w.resize(lw.size()); for(size_t k = 0; k < lw.size(); k++) gw.w[k] = std::exp(lw[k] - mx);
-    size_t s = draw_w(gw.w, gen);
+    size_t vsel = v0;
+    if(vp != v0) {
+      const double l0 = log_m(lw, gw.cv, v0, std::log(pv[v0])), l1 = log_m(lw, gw.cv, vp, std::log(pv[vp]));
+      if(!(l0 > -std::numeric_limits<double>::infinity())) vsel = vp;            // the current rule is not admissible (moved x)
+      else if(l1 > -std::numeric_limits<double>::infinity() && (l1 >= l0 || std::log(gen.uniform()) < l1 - l0)) vsel = vp;
+    }
+    double mx = -std::numeric_limits<double>::infinity();
+    for(size_t k = 0; k < lw.size(); k++) if(gw.cv[k] == vsel && lw[k] > mx) mx = lw[k];
+    gw.w.resize(lw.size()); for(size_t k = 0; k < lw.size(); k++) gw.w[k] = (gw.cv[k] == vsel) ? std::exp(lw[k] - mx) : 0.0;
+    const size_t s = draw_w(gw.w, gen);
     if(stat) stat[6]++;
     const size_t vs = gw.cv[s], cs = gw.cc[s];
     if(vs == eta->getv() && cs == eta->getc()) continue;
