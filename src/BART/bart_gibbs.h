@@ -20,7 +20,6 @@
 #include "info.h"
 #include "rn.h"
 #include <vector>
-#include <map>
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -28,12 +27,16 @@
 namespace bmv {
 
 // per-leaf part of the Gaussian leaf-integrated log likelihood that differs between trees with the same number of leaves
-// (identical to lh_bd in bd.h; the +log(sigma) per leaf cancels because both moves keep the number of leaves)
-inline double lh(size_t n, double sy, double sigma, double tau)
-{
-  double s2 = sigma*sigma, t2 = tau*tau, k = n*t2 + s2;
-  return -.5*std::log(k) + ((t2*sy*sy)/(2.0*s2*k));
-}
+// (identical to lh_bd in bd.h; the +log(sigma) per leaf cancels because both moves keep the number of leaves).
+// k = n tau^2 + sigma^2 and log(k) are tabulated for n = 0, ..., N once per sweep (sigma and tau are fixed within a sweep).
+struct LhTab {
+  double s2, t2; std::vector<double> k, lk;
+  void set(size_t N, double sigma, double tau) {
+    s2 = sigma*sigma; t2 = tau*tau; k.resize(N + 1); lk.resize(N + 1);
+    for(size_t n = 0; n <= N; n++) { k[n] = n*t2 + s2; lk[n] = std::log(k[n]); }
+  }
+  double operator()(size_t n, double sy) const { return -.5*lk[n] + ((t2*sy*sy)/(2.0*s2*k[n])); }
+};
 
 // admissible cutpoint range [L,U] of variable v in node nd's region. rg() only TIGHTENS the interval it is given, so it is
 // initialised to the full range every time (porting caution 3).
@@ -46,6 +49,20 @@ inline int ncut(tree::tree_p nd, size_t v, xinfo& xi, int* Lo = 0, int* Uo = 0)
   return U - L + 1;
 }
 
+// tighten [L,U] by a rule on v with cutpoint c for a node in the rule's left (left = true) or right subtree (as tree::rg)
+inline void tighten(int& L, int& U, bool left, int c)
+{
+  if(left) { if(c <= U) U = c - 1; } else { if(c >= L) L = c + 1; }
+}
+
+// range [L,U] of variable v in node d's region from every rule above d except the rule of node skip (rg() without skip)
+inline void rg_skip(tree::tree_p d, size_t v, tree::tree_p skip, xinfo& xi, int& L, int& U)
+{
+  L = 0; U = (int)xi[v].size() - 1;
+  for(tree::tree_p nd = d; nd->getp(); nd = nd->getp()) { tree::tree_p P = nd->getp();
+    if(P != skip && P->getv() == v) tighten(L, U, nd == P->getl(), (int)P->getc()); }
+}
+
 // one discrete draw from unnormalised weights w (one uniform; inverse cdf)
 inline size_t draw_w(const std::vector<double>& w, rn& gen)
 {
@@ -55,21 +72,35 @@ inline size_t draw_w(const std::vector<double>& w, rn& gen)
   size_t k = w.size() - 1; while(k > 0 && w[k] <= 0.0) k--; return k;
 }
 
-// bottom node of every observation and the observations of every bottom node, for the current tree (kept up to date by the moves,
-// so that a move at eta costs O(observations in eta's region) instead of O(n))
+// observations of every bottom node of the current tree (kept up to date by the moves, so that a move at eta costs O(observations in
+// eta's region) instead of O(n)). The moves keep the topology, so the bottom nodes keep their getbots() order and the bottom nodes
+// below any node form a contiguous block of it: ob[st[g]], ..., ob[st[g+1]-1] are the observations of bots[g] and the region of a
+// node is one contiguous block of ob.
 struct Route {
-  std::vector<tree::tree_p> leaf;
-  std::map<tree::tree_p, std::vector<size_t> > mem;
+  tree::npv bots; std::vector<size_t> ob, st, cnt, tmp, buf;
+  size_t pos(tree::tree_p b, size_t from) const { while(bots[from] != b) from++; return from; }
   void build(tree& x, xinfo& xi, dinfo& di) {
-    leaf.resize(di.n); mem.clear();
-    for(size_t i = 0; i < di.n; i++) { leaf[i] = x.bn(di.x + i*di.p, xi); mem[leaf[i]].push_back(i); }
+    bots.clear(); x.getbots(bots); const size_t nL = bots.size();
+    ob.resize(di.n); tmp.resize(di.n); buf.resize(di.n); cnt.assign(nL, 0); st.assign(nL + 1, 0);
+    for(size_t i = 0; i < di.n; i++) { tmp[i] = pos(x.bn(di.x + i*di.p, xi), 0); cnt[tmp[i]]++; }
+    for(size_t g = 0; g < nL; g++) { st[g + 1] = st[g] + cnt[g]; cnt[g] = st[g]; }
+    for(size_t i = 0; i < di.n; i++) ob[cnt[tmp[i]]++] = i;
   }
-  // observations in the region of eta = union over eta's bottom nodes
-  void region_of(tree::tree_p eta, std::vector<size_t>& reg) {
-    std::vector<tree::tree_p> bots; eta->getbots(bots); reg.clear();
-    for(size_t a = 0; a < bots.size(); a++) { std::map<tree::tree_p, std::vector<size_t> >::iterator it = mem.find(bots[a]);
-      if(it != mem.end()) reg.insert(reg.end(), it->second.begin(), it->second.end()); }
+  // regroup the block of the nb bottom nodes from g0 on; observation k of the block goes to bottom node g0 + tmp[k]
+  void regroup(size_t g0, size_t nb) {
+    const size_t s0 = st[g0], ne = st[g0 + nb] - s0;
+    for(size_t k = 0; k < ne; k++) buf[k] = ob[s0 + k];
+    for(size_t a = 0; a < nb; a++) cnt[a] = 0;
+    for(size_t k = 0; k < ne; k++) cnt[tmp[k]]++;
+    for(size_t a = 0; a < nb; a++) { st[g0 + a + 1] = st[g0 + a] + cnt[a]; cnt[a] = st[g0 + a]; }
+    for(size_t k = 0; k < ne; k++) ob[cnt[tmp[k]]++] = buf[k];
   }
+};
+
+// working storage of the Gibbs update, kept across trees and sweeps
+struct GibbsWork {
+  LhTab lt; Route Rt;
+  std::vector<int> la, ra; std::vector<double> H, S, lw, w, lq; std::vector<size_t> cv, cc; tree::npv all, bl, br;
 };
 
 // GIBBS UPDATE OF THE SPLIT RULE OF AN ARBITRARY INTERNAL NODE eta. Given the topology, every other rule, sigma and pv, with the leaf
@@ -77,105 +108,126 @@ struct Route {
 //   P(v, c) prop s_v / N_eta(v) x prod_{internal d below eta} 1{c_d admissible} / N_d(v, c) x prod_{leaves l below eta} (1 - PG_l(v, c))
 //            x exp{sum_l lh(n_l(v, c), sy_l(v, c))} x 1{n_l(v, c) >= 5 for every leaf l below eta}
 // (the factors PG(d) s_{v_d} of the internal descendants do not depend on (v, c): an internal node with an admissible rule can split).
-// Every observation of eta's region is routed once through the left subtree and once through the right subtree (their rules are fixed):
-// it reaches leaf la(i) if it goes left at eta, ra(i) if it goes right, and it goes left under (v, c) iff kidx[i p + v] <= c. The leaf
-// statistics of all cutpoints of v then follow from prefix sums over the cutpoint index. For a nog node this is nog_rule_weights.
-inline void rule_weights(tree::tree_p eta, const std::vector<size_t>& R, xinfo& xi, dinfo& di, pinfo& pi, double sigma,
-                         std::vector<double>& pv, const int* kidx, std::vector<double>& lw, std::vector<size_t>& cv, std::vector<size_t>& cc,
-                         std::vector<int>& la, std::vector<int>& ra, std::vector<tree::tree_p>& leaves)
+// The bottom nodes below eta are Rt.bots[g0 + a], a < nl in the left subtree and nl <= a < nb in the right subtree. Every observation
+// of eta's region reaches leaf la(i) if it goes left at eta and ra(i) if it goes right (the rules below eta are fixed), and it goes
+// left under (v, c) iff kidx[i p + v] <= c. The leaf statistics of all cutpoints of every v follow from prefix sums of one histogram
+// pass over the region. Only the rules on v of the nodes below eta depend on eta's rule, so the other admissibility checks, the N_d of
+// the descendants that do not split on v and the (1 - PG_l) factors are computed once per node. lq[g] = log(1 - PG(Rt.bots[g])).
+inline void rule_weights(tree::tree_p eta, size_t g0, size_t nl, size_t nb, xinfo& xi, dinfo& di, std::vector<double>& pv,
+                         const int* kidx, GibbsWork& gw)
 {
-  const size_t p = pv.size(), ne = R.size();
-  const size_t v0 = eta->getv(), c0 = eta->getc();
+  const size_t p = pv.size();
   tree::tree_p TL = eta->getl(), TR = eta->getr();
-  std::vector<tree::tree_p> bl, br; TL->getbots(bl); TR->getbots(br);
-  const size_t nl = bl.size(), nb = nl + br.size();
-  leaves.clear(); leaves.insert(leaves.end(), bl.begin(), bl.end()); leaves.insert(leaves.end(), br.begin(), br.end());
-  std::map<tree::tree_p, int> id; for(size_t a = 0; a < nb; a++) id[leaves[a]] = (int)a;
+  Route& Rt = gw.Rt; std::vector<int>& la = gw.la; std::vector<int>& ra = gw.ra; const std::vector<double>& lq = gw.lq;
+  const bool nog = (nb == 2 && nl == 1);   // both children are bottom nodes: la = 0 and ra = 1 for all, one histogram serves both
+  // region (in getbots order); an observation in a left (right) leaf is in that leaf when it goes left (right) at eta
+  const size_t* R = Rt.ob.data() + Rt.st[g0]; const size_t ne = Rt.st[g0 + nb] - Rt.st[g0];
   la.resize(ne); ra.resize(ne);
-  for(size_t k = 0; k < ne; k++) { double* xx = di.x + R[k]*di.p; la[k] = id[TL->bn(xx, xi)]; ra[k] = id[TR->bn(xx, xi)]; }
-  std::vector<tree::tree_p> desc; { tree::npv sub; eta->getnodes(sub); for(size_t a = 0; a < sub.size(); a++) if(sub[a] != eta && sub[a]->getl() != 0) desc.push_back(sub[a]); }
-  std::vector<double> pg(nb); for(size_t a = 0; a < nb; a++) pg[a] = pi.alpha/std::pow(1.0 + leaves[a]->depth(), pi.mybeta);
+  for(size_t a = 0; a < nb; a++) for(size_t q = Rt.st[g0 + a]; q < Rt.st[g0 + a + 1]; q++) { const size_t k = q - Rt.st[g0];
+    double* xx = di.x + R[k]*di.p;
+    if(a < nl) { la[k] = (int)a; ra[k] = (int)(Rt.pos(TR->bn(xx, xi), g0 + nl) - g0); }
+    else { la[k] = (int)(Rt.pos(TL->bn(xx, xi), g0) - g0); ra[k] = (int)a; } }
+  // internal descendants: their range on their own variable without eta's rule, its log size, and their side of eta
+  std::vector<tree::tree_p> desc; std::vector<int> dL, dU; std::vector<char> dleft, dok; std::vector<double> dln;
+  { tree::npv sub; eta->getnodes(sub);
+    for(size_t a = 0; a < sub.size(); a++) { tree::tree_p d = sub[a]; if(d == eta || d->getl() == 0) continue;
+      int Ls, Us; rg_skip(d, d->getv(), eta, xi, Ls, Us);
+      tree::tree_p up = d; while(up->getp() != eta) up = up->getp();
+      desc.push_back(d); dL.push_back(Ls); dU.push_back(Us); dleft.push_back(up == TL);
+      dok.push_back((int)d->getc() >= Ls && (int)d->getc() <= Us); dln.push_back(dok.back() ? std::log((double)(Us - Ls + 1)) : 0.0); } }
+  // leaves: the first two variables with a nonempty range without eta's rule (a witness u != v for 1 - PG_l when eta splits on v)
+  std::vector<size_t> w1(nb, p), w2(nb, p);
+  for(size_t a = 0; a < nb; a++) for(size_t u = 0; u < p && w2[a] == p; u++) { int Ls, Us; rg_skip(Rt.bots[g0 + a], u, eta, xi, Ls, Us);
+    if(Us >= Ls) { if(w1[a] == p) w1[a] = u; else w2[a] = u; } }
   std::vector<int> L(p), U(p); for(size_t u = 0; u < p; u++) ncut(eta, u, xi, &L[u], &U[u]);
-  lw.clear(); cv.clear(); cc.clear();
-  std::vector<double> H, S, pn(nb), ps(nb), tn(nb), ts(nb);
-  std::vector<tree::tree_p> dv; std::vector<size_t> lnw;
+  // the factors that do not depend on c, for every variable v that eta can split on (summed in the order of the c loop below)
+  std::vector<size_t> av, nc1, dvi, dvo(1, 0), lna, lno(1, 0); std::vector<int> lnL, lnU; std::vector<double> acst; size_t ncmax = 0;
   for(size_t v = 0; v < p; v++) {
     if(U[v] < L[v]) continue;
-    const size_t nc1 = xi[v].size() + 1;
-    // eta splits on v: the ranges of the other variables below eta do not depend on c
-    eta->setv(v); eta->setc((size_t)L[v]);
     double cst = std::log(pv[v]) - std::log((double)(U[v] - L[v] + 1));
-    bool okv = true; dv.clear();
+    bool okv = true; const size_t d0 = dvi.size();
     for(size_t a = 0; a < desc.size() && okv; a++) {
-      tree::tree_p d = desc[a];
-      if(d->getv() == v) { dv.push_back(d); continue; }
-      int Ld, Ud; ncut(d, d->getv(), xi, &Ld, &Ud);
-      if((int)d->getc() < Ld || (int)d->getc() > Ud) okv = false;
-      else cst -= std::log((double)(Ud - Ld + 1));
+      if(desc[a]->getv() == v) { dvi.push_back(a); continue; }
+      if(!dok[a]) okv = false; else cst -= dln[a];
     }
-    if(!okv) continue;
-    lnw.clear();
+    if(!okv) { dvi.resize(d0); continue; }
     for(size_t a = 0; a < nb; a++) {
-      bool wit = false;
-      for(size_t u = 0; u < p && !wit; u++) if(u != v && ncut(leaves[a], u, xi) >= 1) wit = true;
-      if(wit) cst += std::log1p(-pg[a]); else lnw.push_back(a);
+      if((w1[a] < p && w1[a] != v) || w2[a] < p) cst += lq[g0 + a];
+      else { int Ls, Us; rg_skip(Rt.bots[g0 + a], v, eta, xi, Ls, Us); lna.push_back(a); lnL.push_back(Ls); lnU.push_back(Us); }
     }
-    // histograms of the routed observations over the cutpoint index: left leaves (prefix) and right leaves (suffix)
-    H.assign(nb*nc1, 0.0); S.assign(nb*nc1, 0.0);
-    for(size_t k = 0; k < ne; k++) { size_t i = R[k]; int b = kidx[i*p + v]; double y = di.y[i];
-      H[la[k]*nc1 + b] += 1.0; S[la[k]*nc1 + b] += y; H[ra[k]*nc1 + b] += 1.0; S[ra[k]*nc1 + b] += y; }
-    for(size_t a = 0; a < nb; a++) { pn[a] = 0.0; ps[a] = 0.0; tn[a] = 0.0; ts[a] = 0.0;
-      for(size_t b = 0; b < nc1; b++) { tn[a] += H[a*nc1 + b]; ts[a] += S[a*nc1 + b]; }
-      for(int b = 0; b < L[v]; b++) { pn[a] += H[a*nc1 + b]; ps[a] += S[a*nc1 + b]; } }
+    av.push_back(v); nc1.push_back(xi[v].size() + 1); acst.push_back(cst); dvo.push_back(dvi.size()); lno.push_back(lna.size());
+    ncmax += U[v] - L[v] + 1;
+  }
+  // histograms of the routed observations over the cutpoint index of every such v: left leaves (prefix) and right leaves (suffix)
+  const size_t na = av.size(), nr = nog ? 1 : nb;
+  std::vector<size_t> off(na + 1, 0); for(size_t j = 0; j < na; j++) off[j + 1] = off[j] + nr*nc1[j];
+  std::vector<double>& H = gw.H; std::vector<double>& S = gw.S; H.assign(off[na], 0.0); S.assign(off[na], 0.0);
+  for(size_t k = 0; k < ne; k++) { const int* kr = kidx + R[k]*p; const double y = di.y[R[k]];
+    if(nog) { for(size_t j = 0; j < na; j++) { size_t h = off[j] + kr[av[j]]; H[h] += 1.0; S[h] += y; } }
+    else { const size_t l1 = la[k], r1 = ra[k];
+      for(size_t j = 0; j < na; j++) { const size_t b = kr[av[j]];
+        size_t h = off[j] + l1*nc1[j] + b; H[h] += 1.0; S[h] += y; h = off[j] + r1*nc1[j] + b; H[h] += 1.0; S[h] += y; } } }
+  std::vector<double>& lw = gw.lw; std::vector<size_t>& cv = gw.cv; std::vector<size_t>& cc = gw.cc;
+  lw.resize(ncmax); cv.resize(ncmax); cc.resize(ncmax); size_t nw = 0;
+  std::vector<double> pn(nb), ps(nb), tn(nb), ts(nb);
+  for(size_t j = 0; j < na; j++) {
+    const size_t v = av[j], m = nc1[j]; const double* Hv = &H[off[j]]; const double* Sv = &S[off[j]];
+    for(size_t a = 0; a < nb; a++) { const size_t o = (nog ? 0 : a)*m; pn[a] = 0.0; ps[a] = 0.0; tn[a] = 0.0; ts[a] = 0.0;
+      for(size_t b = 0; b < m; b++) { tn[a] += Hv[o + b]; ts[a] += Sv[o + b]; }
+      for(int b = 0; b < L[v]; b++) { pn[a] += Hv[o + b]; ps[a] += Sv[o + b]; } }
     for(int c = L[v]; c <= U[v]; c++) {
       bool ok = true;
-      for(size_t a = 0; a < nb; a++) { pn[a] += H[a*nc1 + c]; ps[a] += S[a*nc1 + c]; }
+      for(size_t a = 0; a < nb; a++) { const size_t o = (nog ? 0 : a)*m; pn[a] += Hv[o + c]; ps[a] += Sv[o + c]; }
       for(size_t a = 0; a < nb && ok; a++) { double n = (a < nl) ? pn[a] : tn[a] - pn[a]; if(n < 5.0) ok = false; }
       if(!ok) continue;
-      eta->setc((size_t)c);
-      double w = cst;
-      for(size_t q = 0; q < dv.size() && ok; q++) { int Ld, Ud; ncut(dv[q], v, xi, &Ld, &Ud);
-        if((int)dv[q]->getc() < Ld || (int)dv[q]->getc() > Ud) ok = false;
+      double w = acst[j];
+      for(size_t q = dvo[j]; q < dvo[j + 1] && ok; q++) { const size_t a = dvi[q]; int Ld = dL[a], Ud = dU[a]; tighten(Ld, Ud, dleft[a], c);
+        if((int)desc[a]->getc() < Ld || (int)desc[a]->getc() > Ud) ok = false;
         else w -= std::log((double)(Ud - Ld + 1)); }
       if(!ok) continue;
-      for(size_t q = 0; q < lnw.size(); q++) if(ncut(leaves[lnw[q]], v, xi) >= 1) w += std::log1p(-pg[lnw[q]]);
+      for(size_t q = lno[j]; q < lno[j + 1]; q++) { int Ll = lnL[q], Ul = lnU[q]; tighten(Ll, Ul, lna[q] < nl, c);
+        if(Ul - Ll + 1 >= 1) w += lq[g0 + lna[q]]; }
       for(size_t a = 0; a < nb; a++) {
-        if(a < nl) w += lh((size_t)pn[a], ps[a], sigma, pi.tau);
-        else w += lh((size_t)(tn[a] - pn[a]), ts[a] - ps[a], sigma, pi.tau);
+        if(a < nl) w += gw.lt((size_t)pn[a], ps[a]);
+        else w += gw.lt((size_t)(tn[a] - pn[a]), ts[a] - ps[a]);
       }
-      lw.push_back(w); cv.push_back(v); cc.push_back((size_t)c);
+      lw[nw] = w; cv[nw] = v; cc[nw] = (size_t)c; nw++;
     }
   }
-  eta->setv(v0); eta->setc(c0);
+  lw.resize(nw); cv.resize(nw); cc.resize(nw);
 }
 
 // Gibbs scan over every internal node of the tree (pre-order): each rule is drawn from rule_weights; the routing of eta's region is
 // updated after each draw. The scan keeps the topology, so the set of internal nodes is the same throughout. No tuning constant.
-// Counters: stat[6] draws, stat[7] draws that changed the rule.
-inline void gibbs_all(tree& x, xinfo& xi, dinfo& di, pinfo& pi, double sigma, std::vector<size_t>& nv, std::vector<double>& pv,
-                      const int* kidx, rn& gen, long* stat)
+// gw.lt must be set for the current sigma and tau. Counters: stat[6] draws, stat[7] draws that changed the rule.
+inline void gibbs_all(tree& x, xinfo& xi, dinfo& di, pinfo& pi, std::vector<size_t>& nv, std::vector<double>& pv,
+                      const int* kidx, GibbsWork& gw, rn& gen, long* stat)
 {
   if(x.treesize() == 1) return;
-  Route Rt; Rt.build(x, xi, di);
-  tree::npv all; x.getnodes(all);
-  std::vector<size_t> reg; std::vector<double> lw; std::vector<size_t> cv, cc; std::vector<int> la, ra; std::vector<tree::tree_p> leaves;
-  for(size_t a = 0; a < all.size(); a++) {
-    tree::tree_p eta = all[a];
+  Route& Rt = gw.Rt; Rt.build(x, xi, di);
+  gw.lq.resize(Rt.bots.size());
+  for(size_t g = 0; g < gw.lq.size(); g++) { double pg = pi.alpha/std::pow(1.0 + Rt.bots[g]->depth(), pi.mybeta); gw.lq[g] = std::log1p(-pg); }
+  gw.all.clear(); x.getnodes(gw.all);
+  const size_t p = pv.size();
+  for(size_t a = 0; a < gw.all.size(); a++) {
+    tree::tree_p eta = gw.all[a];
     if(eta->getl() == 0) continue;
-    Rt.region_of(eta, reg);
-    rule_weights(eta, reg, xi, di, pi, sigma, pv, kidx, lw, cv, cc, la, ra, leaves);
+    gw.bl.clear(); gw.br.clear(); eta->getl()->getbots(gw.bl); eta->getr()->getbots(gw.br);
+    const size_t nl = gw.bl.size(), nb = nl + gw.br.size(), g0 = Rt.pos(gw.bl[0], 0);
+    rule_weights(eta, g0, nl, nb, xi, di, pv, kidx, gw);
+    const std::vector<double>& lw = gw.lw;
     if(lw.empty()) continue;
     double mx = lw[0]; for(size_t k = 1; k < lw.size(); k++) if(lw[k] > mx) mx = lw[k];
-    std::vector<double> w(lw.size()); for(size_t k = 0; k < lw.size(); k++) w[k] = std::exp(lw[k] - mx);
-    size_t s = draw_w(w, gen);
+    gw.w.resize(lw.size()); for(size_t k = 0; k < lw.size(); k++) gw.w[k] = std::exp(lw[k] - mx);
+    size_t s = draw_w(gw.w, gen);
     if(stat) stat[6]++;
-    if(cv[s] == eta->getv() && cc[s] == eta->getc()) continue;
+    const size_t vs = gw.cv[s], cs = gw.cc[s];
+    if(vs == eta->getv() && cs == eta->getc()) continue;
     if(stat) stat[7]++;
-    nv[eta->getv()]--; nv[cv[s]]++; eta->setv(cv[s]); eta->setc(cc[s]);
-    for(size_t b = 0; b < leaves.size(); b++) Rt.mem[leaves[b]].clear();
-    const size_t p = pv.size();
-    for(size_t k = 0; k < reg.size(); k++) { size_t i = reg[k]; tree::tree_p nb = leaves[(kidx[i*p + cv[s]] <= (int)cc[s]) ? la[k] : ra[k]];
-      Rt.leaf[i] = nb; Rt.mem[nb].push_back(i); }
+    nv[eta->getv()]--; nv[vs]++; eta->setv(vs); eta->setc(cs);
+    const size_t s0 = Rt.st[g0], ne = Rt.st[g0 + nb] - s0;
+    for(size_t k = 0; k < ne; k++) Rt.tmp[k] = (kidx[Rt.ob[s0 + k]*p + vs] <= (int)cs) ? gw.la[k] : gw.ra[k];
+    Rt.regroup(g0, nb);
   }
 }
 
