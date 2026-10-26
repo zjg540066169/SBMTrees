@@ -97,8 +97,8 @@ public:
 
     NumericVector Y_ = Y - re - tau_samples;
     tree->set_data(X, Y_);
-    // two sweeps of the trees, both given the model's sigma
-    List tree_obj = tree -> update(sigma, 1, 1, 1, false, 1L, false);
+    // one sweep of the trees, given the model's sigma
+    List tree_obj = tree -> update(sigma, 0, 1, 1, false, 1L, false);
     tree_pre = tree_obj["yhat.train.mean"];
     // if(CDP_re || CDP_residual)
     //   tree_pre_mean = mean(tree_pre);

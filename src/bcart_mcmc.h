@@ -117,8 +117,8 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
 
     NumericVector Y_ = Y_lat - tau_samples;
     tree->set_data(X_obs, Y_);
-    // two sweeps of the trees, both given the model's sigma
-    List tree_obj = tree->update(sigma, 1, 1, 1, false, 1L, false);
+    // one sweep of the trees, given the model's sigma
+    List tree_obj = tree->update(sigma, 0, 1, 1, false, 1L, false);
     tree_pre = as<NumericVector>(tree_obj["yhat.train.mean"]);
 
     NumericVector residual_tem = Y_lat - tree_pre;

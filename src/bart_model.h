@@ -435,15 +435,15 @@ public:
 
   void seed_rk(unsigned long s){ rkgen.seed(s); }
 
-  // Pure-C++ mirror of update(sigma, 1, 1, 1, false, 1L, false): two sweeps of the
-  // trees, both given the model's sigma, using the rk stream instead of the R RNG.
+  // Pure-C++ mirror of update(sigma, 0, 1, 1, false, 1L, false): one sweep of the
+  // trees, given the model's sigma, using the rk stream instead of the R RNG.
   // MUST NOT touch the R API: only called from worker threads.
   void update_core(double sigma_pass){
     this->sigma = sigma_pass;
     std::stringstream treess;
     treess.precision(10);
     treess << 1 << " " << ntrees << " " << p << endl;
-    for(int it = 0; it < 2; ++it) bm.draw(this->sigma, rkgen);
+    bm.draw(this->sigma, rkgen);
     core_fit.resize(n);
     for(size_t k=0; k<n; k++) core_fit[k] = bm.f(k);
     for(size_t j=0; j<(size_t)ntrees; j++) treess << bm.gettree(j);
