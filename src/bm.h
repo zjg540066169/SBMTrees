@@ -408,6 +408,50 @@ public:
     return y_pre;
   }
 
+  // Log density of the value that predict_sample draws for a row (Sec 2.2.4): eta_ij' from the Polya urn
+  // predictive (eq. 5) and, for a new subject, mu_i' from the urn of the random-effects DP (eq. 6) with
+  // b_i' ~ MVN(mu_i', Sigma), all integrated out. This is the proposal density of the MH step in
+  // sequential imputation; predict_probability_log (Table 1) is the density of the target.
+  double proposal_log_density(double Y_test, double fX_test, const NumericVector& Zi,
+                              const std::string& subject_id_test, int row_id_test) {
+    if (row_id_to_id.find(std::to_string(row_id_test)) != row_id_to_id.end())
+      return predict_probability_log(Y_test, fX_test, Zi, subject_id_test, row_id_test);
+    // eta components (mean, variance, log weight), as drawn by predict_tau(tau)
+    std::vector<double> em, ev, ew;
+    if (CDP_residual) {
+      const double M = tau["M"], n = as<NumericMatrix>(tau["samples"]).nrow(), lam = tau["lambda"], s = tau["sigma"];
+      IntegerVector nk = table(as<IntegerVector>(tau["cluster"])); CharacterVector nm = nk.names(); NumericMatrix ctr = tau["y"];
+      em.push_back(0.0); ev.push_back(lam * s * s); ew.push_back(std::log(M / (M + n)));
+      for (int h = 0; h < nk.length(); ++h) {
+        em.push_back(ctr(std::stoi(as<std::string>(nm[h])), 0)); ev.push_back(0.0); ew.push_back(std::log(nk[h] / (M + n)));
+      }
+    } else { em.push_back(0.0); ev.push_back(0.0); ew.push_back(0.0); }
+    // z'b components (mean, variance, log weight), as drawn by predict_re
+    std::vector<double> bm_, bv, bw;
+    if (auto it = subject_to_B.find(subject_id_test); it != subject_to_B.end()) {
+      bm_.push_back(innerProduct(Zi, B(it->second, _))); bv.push_back(0.0); bw.push_back(0.0);
+    } else {
+      arma::vec z = as<arma::vec>(Zi);
+      const double zSz = arma::as_scalar(z.t() * cov * z);
+      if (CDP_re) {
+        const double M = B_tau["M"], N = as<NumericMatrix>(B_tau["samples"]).nrow(), lam = B_tau["lambda"];
+        arma::mat S0 = as<arma::mat>(B_tau["Sigma"]);
+        IntegerVector nk = table(as<IntegerVector>(B_tau["cluster"])); CharacterVector nm = nk.names(); NumericMatrix ctr = B_tau["y"];
+        bm_.push_back(0.0); bv.push_back(zSz + lam * arma::as_scalar(z.t() * S0 * z)); bw.push_back(std::log(M / (M + N)));
+        for (int h = 0; h < nk.length(); ++h) {
+          bm_.push_back(innerProduct(Zi, ctr(std::stoi(as<std::string>(nm[h])), _))); bv.push_back(zSz); bw.push_back(std::log(nk[h] / (M + N)));
+        }
+      } else { bm_.push_back(0.0); bv.push_back(zSz); bw.push_back(0.0); }
+    }
+    double mx = -INFINITY; std::vector<double> lt;
+    for (size_t a = 0; a < em.size(); ++a) for (size_t b = 0; b < bm_.size(); ++b) {
+      lt.push_back(ew[a] + bw[b] + R::dnorm(Y_test, fX_test + em[a] + bm_[b], std::sqrt(ev[a] + bv[b] + sigma * sigma), true));
+      mx = std::max(mx, lt.back());
+    }
+    double sm = 0.0; for (double v : lt) sm += std::exp(v - mx);
+    return mx + std::log(sm);
+  }
+
   double predict_probability_log(double Y_test,
                                  double fX_test,
                                  const NumericVector& Zi,

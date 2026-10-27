@@ -331,7 +331,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         continue;
       }
 
-      if (type[i+1]){ // only for binary
+      { // self model at the current value (Table 1): a Gibbs factor for a binary covariate, part of the MH ratio for a continuous one
         NumericMatrix Xi = row_matrix(X(_, Range(0, i)), miss_mask);  // predictors for X_{i+1}, missing rows only
         NumericVector fXi = chain_collection[i]->predict_fix(Xi);
         int t = 0;
@@ -409,6 +409,18 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
           }
         }
       }
+      // density of the proposal (the draw of Sec 2.2.4) at the proposed and at the current value: it does not
+      // cancel with the self-model term of the target (Table 1) in the MH ratio
+      NumericVector q_num_log(n), q_dom_log(n);
+      if(type[i + 1] == 0){
+        int t = 0;
+        for(int j = 0; j < n; ++j) if(R(j, i + 1)){
+          NumericVector zj = Z(j, _);
+          q_num_log[j] = chain_collection[i]->proposal_log_density(new_y_train[j], fX[t], zj, std::string(subject_id[j]), j);
+          q_dom_log[j] = chain_collection[i]->proposal_log_density(y_train[j], fX[t], zj, std::string(subject_id[j]), j);
+          ++t;
+        }
+      }
       for(int j = i + 2; j < p; ++j){
         if (j >= p){
           break;
@@ -467,7 +479,8 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
             NumericVector dom_log = prob_collection_dom_log(k, _);// Rcpp::Range(i + 1, p - 1));
             num_log = num_log[Range(i + 1, p - 1)];
             dom_log = dom_log[Range(i + 1, p - 1)];
-            double log_accept = sum(num_log) - sum(dom_log);// + prob_collection_num_log_expectation(k, i) - prob_collection_dom_log_expectation(k, i);// + prob_collection_num_log(k, i) - prob_collection_dom_log(k, i);
+            double log_accept = sum(num_log) - sum(dom_log)
+              + (prob_collection_num_log(k, i) - q_num_log[k]) - (prob_collection_dom_log(k, i) - q_dom_log[k]);
 
             if(log(runif(1)[0]) < log_accept){
               replace_n++;
@@ -506,6 +519,9 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       CharacterVector subject_id_ymiss = subject_id[Y_miss_ind];
       IntegerVector row_id_ymiss = seqC(0, Y.length() - 1)[Y_miss_ind];
       NumericVector new_y_miss = chain_collection[p - 1]->predict_sample(X_ymiss, Z_ymiss, subject_id_ymiss, row_id_ymiss);
+      // continuous outcome: MH step with the proposal density (the draw of Sec 2.2.4) against the target density
+      // (Table 1); a binary outcome keeps the draw
+      NumericVector fY = chain_collection[p - 1]->predict_fix(X_ymiss);
 
       int missing = 0;
       int replace_n = 0;
@@ -513,12 +529,18 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       for(int k = 0 ; k < n; ++k){
         if (R(k, p) == 1){
           missing++;
-          replace_n++;
-          Y[k] = new_y_miss[t];
+          bool accept = true;
+          if(!binary_outcome){
+            NumericVector zk = Z(k, _); std::string sk = std::string(subject_id[k]);
+            double la = (chain_collection[p - 1]->predict_probability_log(new_y_miss[t], fY[t], zk, sk, k) - chain_collection[p - 1]->proposal_log_density(new_y_miss[t], fY[t], zk, sk, k))
+                      - (chain_collection[p - 1]->predict_probability_log(Y[k], fY[t], zk, sk, k) - chain_collection[p - 1]->proposal_log_density(Y[k], fY[t], zk, sk, k));
+            accept = log(runif(1)[0]) < la;
+          }
+          if(accept){ replace_n++; Y[k] = new_y_miss[t]; }
           ++t;
         }
       }
-      double ar = replace_n / missing;
+      double ar = (double)replace_n / missing;
       //chain_collection[p - 1].accept_tau(accept_vector);
       if(verbose){
         std::string blank(23, ' ');
