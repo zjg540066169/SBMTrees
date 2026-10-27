@@ -22,6 +22,8 @@
 #'   \item \code{"skewed_normal"}: Skew-normal distribution.
 #'   \item \code{"t3"}: Student's t-distribution with 3 degrees of freedom.
 #'   \item \code{"t2"}: Student's t-distribution with 2 degrees of freedom.
+#'   \item \code{"normal_mixture_hetero"}: Mixture of two normal distributions with different variances,
+#'   \eqn{0.4\,N(-6, 1^2) + 0.6\,N(4, 4^2)}, with mean 0 and median close to 0.
 #' }
 #' @param randeff A character string specifying the distribution of the random effects.
 #' Options are:
@@ -76,7 +78,7 @@
 #' @importFrom MASS mvrnorm
 #' @importFrom sn rmsn rmst rsn
 #' @importFrom dplyr if_else case_when
-simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs_per_sub = 5, seed = NULL, nonlinear = FALSE, residual = c("normal", "normal_mixture", "skewed_normal", "t3", "t2"), randeff = c("MVN", "MVN_mixture", "skewed_MVN", "MVT3", "MVT2")){
+simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs_per_sub = 5, seed = NULL, nonlinear = FALSE, residual = c("normal", "normal_mixture", "skewed_normal", "t3", "t2", "normal_mixture_hetero"), randeff = c("MVN", "MVN_mixture", "skewed_MVN", "MVT3", "MVT2")){
 
 
   if(!is.null(seed))
@@ -144,7 +146,8 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
     residual == "normal_mixture" ~ dplyr::if_else(rbinom(sum(I), 1, 0.5) == 1, rnorm(n = sum(I), 5, sd = 2), rnorm(n = sum(I), -5, sd = 2)),
     residual == "skewed_normal" ~ sn::rsn(n = sum(I), xi = 0, omega = 5, alpha=8, tau = 3.5),
     residual == "t3" ~ rt(sum(I), df = 3),
-    residual == "t2" ~ rt(sum(I), df = 2)
+    residual == "t2" ~ rt(sum(I), df = 2),
+    residual == "normal_mixture_hetero" ~ dplyr::if_else(rbinom(sum(I), 1, 0.4) == 1, rnorm(n = sum(I), -6, sd = 1), rnorm(n = sum(I), 4, sd = 4))
   )
 
   return(list(subject_id_train = subject_id_train, Z_train = Z[I,], X_train = X[I,], Y_train = Y_train + res, X_pop = X, y_pop = Y, I = I, subject_id_test = subject_id[!I],  Z_test = Z[!I,], X_test = X[!I,], Y_test = Y[!I], X_src = X[I,], Y_src = Y[I]))

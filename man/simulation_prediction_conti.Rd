@@ -10,7 +10,8 @@ simulation_prediction_conti(
   n_obs_per_sub = 5,
   seed = NULL,
   nonlinear = FALSE,
-  residual = c("normal", "normal_mixture", "skewed_normal", "t3", "t2"),
+  residual = c("normal", "normal_mixture", "skewed_normal", "t3", "t2",
+    "normal_mixture_hetero"),
   randeff = c("MVN", "MVN_mixture", "skewed_MVN", "MVT3", "MVT2")
 )
 }
@@ -36,6 +37,8 @@ Options are:
 \item \code{"skewed_normal"}: Skew-normal distribution.
 \item \code{"t3"}: Student's t-distribution with 3 degrees of freedom.
 \item \code{"t2"}: Student's t-distribution with 2 degrees of freedom.
+\item \code{"normal_mixture_hetero"}: Mixture of two normal distributions with different variances,
+\eqn{0.4\,N(-6, 1^2) + 0.6\,N(4, 4^2)}, with mean 0 and median close to 0.
 }}
 
 \item{randeff}{A character string specifying the distribution of the random effects.
