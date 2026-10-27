@@ -360,7 +360,7 @@ public:
       // 4) out-of-sample subject => draw once, cache
     } else {
       if (CDP_re) {
-        NumericVector mu = predict_tau_stick(B_tau, 1)(0, _);
+        NumericVector mu = predict_tau(B_tau, 1)(0, _);
         arma::mat draw = rmvnorm(1, as<arma::vec>(mu), cov);
         Bi = wrap(draw.row(0));
       } else {
@@ -384,7 +384,7 @@ public:
       // 1) row-level cache (training or test)
       if (auto it = row_id_to_id.find(rid); it !=row_id_to_id.end())
         return tau_samples[it->second];
-      return predict_tau_stick(tau, 1)(0, 0);
+      return predict_tau(tau, 1)(0, 0);
     }else{
       return 0;
     }

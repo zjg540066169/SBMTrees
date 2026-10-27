@@ -2209,21 +2209,6 @@ NumericMatrix predict_tau(List tau, long N = 1){
   return predicted_value;
 }
 
-// Proposal draw matching the truncated stick-breaking predictive: sample one
-// atom with stick weights pi over all H atoms (occupied or not). This is
-// exactly the mixture that predict_probability_log (Table 1) evaluates, so
-// using it as the proposal keeps the MH ratio in sequential imputation exact.
-inline NumericMatrix predict_tau_stick(List tau, long N = 1){
-  NumericVector pi = tau["pi"];
-  NumericMatrix y = tau["y"];
-  NumericMatrix predicted_value(N, y.ncol());
-  for(long i = 0; i < N; ++i){
-    int c = sample(seqC(0, pi.length() - 1), 1, true, pi)[0];
-    predicted_value(i, _) = y(c, _);
-  }
-  return predicted_value;
-}
-
 // [[Rcpp::export]]
 NumericVector probit_probability_tau(List tau, NumericVector y_input){
   NumericMatrix y = tau["y"];     // K x 1

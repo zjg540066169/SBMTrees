@@ -45,9 +45,8 @@ using namespace Rcpp;
 //   eps ~ N(0, sigma^2)  (probit latent scale with sigma = 1 when binary).
 // This is Web Algorithm 1/2 restricted to Steps 1-10. With
 // CDP_residual = false it reduces to plain BART, which serves as the
-// benchmark. Out-of-sample draws take eta from the truncated
-// stick-breaking predictive (predict_tau_stick), matching the density
-// used elsewhere in the package; the centering constraint makes
+// benchmark. Out-of-sample draws take eta from the Polya urn predictive
+// (predict_tau, eq. 5 of the paper); the centering constraint makes
 // E[eta] = 0, so the out-of-sample expectation is the BART fit itself.
 // [[Rcpp::export]]
 List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool binary = false,
@@ -179,7 +178,7 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
           post_y_expectation_test(r, _) = fx;
         }
         for(long i2 = 0; i2 < N_test; ++i2){
-          double eta = CDP_residual ? predict_tau_stick(tau, 1)(0, 0) : 0.0;
+          double eta = CDP_residual ? predict_tau(tau, 1)(0, 0) : 0.0;
           double draw = R::rnorm(fx[i2] + eta, sigma);
           post_y_sample_test(r, i2) = binary ? ((draw >= 0) ? 1.0 : 0.0) : draw;
         }
