@@ -28,6 +28,8 @@
 #define BMLMM_H_
 #include "bmlmm.h"
 #endif
+#include <set>
+#include <string>
 
 #ifndef BM_H_
 #define BM_H_
@@ -82,6 +84,26 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
   List imputation_Y_DP = List::create();
   NumericMatrix posterior_beta(npost, X.cols());
   NumericVector posterior_sigma(npost);
+  // state of the outcome model at every kept iteration, for convergence diagnostics: the residual CDP (M, lambda,
+  // number of occupied clusters), the random-effects CDP (the same three) and the random-effects covariance Sigma
+  int d_re = Z.cols();
+  int n_cdp = 3 * (int)CDP_residual + 3 * (int)CDP_re + d_re * (d_re + 1) / 2;
+  NumericMatrix posterior_cdp(npost, n_cdp);
+  {
+    CharacterVector cdp_names(n_cdp); int c = 0;
+    if(CDP_residual){ cdp_names[c++] = "M"; cdp_names[c++] = "lambda"; cdp_names[c++] = "K_residual"; }
+    if(CDP_re){ cdp_names[c++] = "M_re"; cdp_names[c++] = "B_lambda"; cdp_names[c++] = "K_re"; }
+    for(int a = 0; a < d_re; ++a) for(int b = a; b < d_re; ++b) cdp_names[c++] = "Sigma_" + std::to_string(a + 1) + "_" + std::to_string(b + 1);
+    colnames(posterior_cdp) = cdp_names;
+  }
+  auto n_occupied = [](List& t){ IntegerVector cl = t["cluster"]; std::set<int> s(cl.begin(), cl.end()); return (double)s.size(); };
+  auto store_cdp = [&](int r, List& ps){
+    int c = 0;
+    if(CDP_residual){ List t = ps["tau"]; posterior_cdp(r, c++) = (double)t["M"]; posterior_cdp(r, c++) = (double)t["lambda"]; posterior_cdp(r, c++) = n_occupied(t); }
+    if(CDP_re){ List bt = ps["B_tau"]; posterior_cdp(r, c++) = (double)bt["M"]; posterior_cdp(r, c++) = (double)bt["lambda"]; posterior_cdp(r, c++) = n_occupied(bt); }
+    NumericMatrix S = ps["Sigma"];
+    for(int a = 0; a < d_re; ++a) for(int b = a; b < d_re; ++b) posterior_cdp(r, c++) = S(a, b);
+  };
   int  skip_indicator = -1;
 
   std::vector<bm*> chain_collection;
@@ -227,6 +249,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
           if(step >= nburn){
             List posterior_s = chain_collection[p - 1]->posterior_sampling();
             posterior_sigma[step - nburn] = as<double>(posterior_s["sigma"]);
+            store_cdp(step - nburn, posterior_s);
             if(!outcome_BMTrees){
               posterior_beta(step - nburn, _) = as<NumericVector>(posterior_s["beta"]);
             }
@@ -252,6 +275,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
           List posterior_s = chain_collection[p - 1]->posterior_sampling();
 
           posterior_sigma[step - nburn] = as<double>(posterior_s["sigma"]);
+          store_cdp(step - nburn, posterior_s);
           if(!outcome_BMTrees){
             posterior_beta(step - nburn, _) = as<NumericVector>(posterior_s["beta"]);
             //Rcout << as<NumericVector>(posterior_s["beta"]) << std::endl;
@@ -562,11 +586,11 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
 
   if(outcome_BMTrees){
     return List::create(
-      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP
+      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP, Named("posterior_sigma") = posterior_sigma, Named("posterior_cdp") = posterior_cdp
     );
   }else{
     return List::create(
-      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP, Named("posterior_beta") = posterior_beta, Named("posterior_sigma") = posterior_sigma
+      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP, Named("posterior_beta") = posterior_beta, Named("posterior_sigma") = posterior_sigma, Named("posterior_cdp") = posterior_cdp
     );
   }
 

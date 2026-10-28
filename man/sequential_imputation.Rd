@@ -22,6 +22,7 @@ sequential_imputation(
   k = 2,
   ntrees = 200,
   reordering = TRUE,
+  ordering = c("binary_asc", "continuous_asc", "binary_desc", "continuous_desc"),
   pi_DP = 0.9,
   ncores = 1,
   cdp_control = NULL
@@ -64,6 +65,12 @@ sequential_imputation(
 
 \item{reordering}{A logical value indicating whether to apply a reordering strategy for sorting covariates based on missingness. Default: \code{TRUE}.}
 
+\item{ordering}{The order of the conditional models when \code{reordering = TRUE}. Fully observed covariates always come first.
+\code{"binary_asc"} (default): binary covariates from fewer to more missing values, then continuous covariates from fewer to more.
+\code{"continuous_asc"}: continuous covariates then binary covariates, each from fewer to more missing values.
+\code{"binary_desc"}: binary covariates then continuous covariates, each from more to fewer missing values.
+\code{"continuous_desc"}: continuous covariates then binary covariates, each from more to fewer missing values.}
+
 \item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
 
 \item{ncores}{Number of threads for the within-iteration BART updates (1 = serial, previous behavior). Default: \code{1}.}
@@ -73,8 +80,12 @@ sequential_imputation(
 \value{
 A list containing:
 \item{imputed_data}{A three-dimensional array of imputed data with dimensions \code{(npost / skip, N, p + 1)}, where \code{N} is the number of observations and \code{p} is the number of covariates. The last column represents the outcome \code{Y}.}
-\item{posterior_sigma}{(Only if \code{outcome_model = "BMLM"}) A vector of posterior samples for the error standard deviation.}
+\item{posterior_sigma}{A vector of posterior samples for the error standard deviation of the outcome model.}
 \item{posterior_beta}{(Only if \code{outcome_model = "BMLM"}) A matrix of posterior samples for the regression coefficients.}
+\item{posterior_cdp}{A matrix with one row per posterior sample and the state of the outcome model's Dirichlet process components:
+for the residual DP (models \code{"BMTrees"} and \code{"BMTrees_R"}) the concentration \code{M}, the scale \code{lambda} and the number of occupied clusters \code{K_residual};
+for the random-effects DP (models \code{"BMTrees"} and \code{"BMTrees_RE"}) \code{M_re}, \code{B_lambda} and \code{K_re};
+and always the upper triangle of the random-effects covariance matrix, \code{Sigma_1_1}, \code{Sigma_1_2}, ...}
 }
 \description{
 Implements sequential imputation for missing covariates and outcomes in longitudinal data.

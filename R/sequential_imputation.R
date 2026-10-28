@@ -137,14 +137,23 @@ apply_locf_nocb <- function(X, subject_id, is_binary) {
 #' @param k A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values. Default: \code{2.0}.
 #' @param ntrees An integer specifying the number of trees in BART. Default: \code{200}.
 #' @param reordering A logical value indicating whether to apply a reordering strategy for sorting covariates based on missingness. Default: \code{TRUE}.
+#' @param ordering The order of the conditional models when \code{reordering = TRUE}. Fully observed covariates always come first.
+#' \code{"binary_asc"} (default): binary covariates from fewer to more missing values, then continuous covariates from fewer to more.
+#' \code{"continuous_asc"}: continuous covariates then binary covariates, each from fewer to more missing values.
+#' \code{"binary_desc"}: binary covariates then continuous covariates, each from more to fewer missing values.
+#' \code{"continuous_desc"}: continuous covariates then binary covariates, each from more to fewer missing values.
 #' @param pi_DP A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.
 #' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
 #' @param ncores Number of threads for the within-iteration BART updates (1 = serial, previous behavior). Default: \code{1}.
 #'
 #' @return A list containing:
 #' \item{imputed_data}{A three-dimensional array of imputed data with dimensions \code{(npost / skip, N, p + 1)}, where \code{N} is the number of observations and \code{p} is the number of covariates. The last column represents the outcome \code{Y}.}
-#' \item{posterior_sigma}{(Only if \code{outcome_model = "BMLM"}) A vector of posterior samples for the error standard deviation.}
+#' \item{posterior_sigma}{A vector of posterior samples for the error standard deviation of the outcome model.}
 #' \item{posterior_beta}{(Only if \code{outcome_model = "BMLM"}) A matrix of posterior samples for the regression coefficients.}
+#' \item{posterior_cdp}{A matrix with one row per posterior sample and the state of the outcome model's Dirichlet process components:
+#' for the residual DP (models \code{"BMTrees"} and \code{"BMTrees_R"}) the concentration \code{M}, the scale \code{lambda} and the number of occupied clusters \code{K_residual};
+#' for the random-effects DP (models \code{"BMTrees"} and \code{"BMTrees_RE"}) \code{M_re}, \code{B_lambda} and \code{K_re};
+#' and always the upper triangle of the random-effects covariance matrix, \code{Sigma_1_1}, \code{Sigma_1_2}, ...}
 #'
 #' @details The function builds on the Bayesian Trees Mixed-Effects Model (BMTrees), which extends Mixed-Effects
 #' BART by using centralized Dirichlet Process Normal Mixture priors. This framework handles non-normal
@@ -175,7 +184,7 @@ apply_locf_nocb <- function(X, subject_id, is_binary) {
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
 #' @importFrom stats var
-sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outcome = FALSE, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), outcome_model = c("BMTrees", "BMLM"), nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, k = 2.0, ntrees = 200, reordering = TRUE, pi_DP = 0.9, ncores = 1, cdp_control = NULL) {
+sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outcome = FALSE, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), outcome_model = c("BMTrees", "BMLM"), nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, k = 2.0, ntrees = 200, reordering = TRUE, ordering = c("binary_asc", "continuous_asc", "binary_desc", "continuous_desc"), pi_DP = 0.9, ncores = 1, cdp_control = NULL) {
   model = match.arg(model)
   if(is.null(dim(X))){
     stop("More than one covariate is needed!")
@@ -198,14 +207,16 @@ sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outc
 
   mis_num = colSums(is.na(X))
   if(reordering == TRUE){
-    mis_num[mis_num ==0] = -Inf
-    mis_num[mis_num > 0 & type == 1] = mis_num[mis_num > 0 & type == 1] - base::max(mis_num)
-    mis_order = order(mis_num)
+    ordering = match.arg(ordering)
+    first_type = ifelse(ordering %in% c("binary_asc", "binary_desc"), 1, 0)
+    group = ifelse(mis_num == 0, 0, ifelse(type == first_type, 1, 2))   # fully observed covariates, then the first type, then the other
+    within = if(ordering %in% c("binary_desc", "continuous_desc")) -mis_num else mis_num
+    mis_order = order(group, within)
     re_order = seq(ncol(is.na(X)))
     type = type[mis_order]
     X[,re_order] = X[,mis_order]
     colnames(X) = colnames(X)[mis_order]
-    message("reordering: new covariates order is ", paste(colnames(X), collapse = " "), "\n")
+    message("reordering (", ordering, "): new covariates order is ", paste(colnames(X), collapse = " "), "\n")
   }
 
 
@@ -247,6 +258,7 @@ sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outc
   #return(imputation_X_DP)
   posterior_sigma = imputation_X_DP$posterior_sigma
   posterior_beta = imputation_X_DP$posterior_beta
+  posterior_cdp = imputation_X_DP$posterior_cdp
   #return(imputation_X_DP)
   imputation_Y = t(do.call(cbind, imputation_X_DP$imputation_Y_DP))
   if(reordering == TRUE){
@@ -279,9 +291,9 @@ sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outc
   message("\n")
   message("Finish imputation with ", length(imputation_X_DP), " imputed sets\n")
   if(outcome_BMTrees){
-    return(list(imputed_data = imputation_X))
+    return(list(imputed_data = imputation_X, posterior_sigma = posterior_sigma, posterior_cdp = posterior_cdp))
   }else{
-    return(list(imputed_data = imputation_X, posterior_sigma = posterior_sigma, posterior_beta = posterior_beta))
+    return(list(imputed_data = imputation_X, posterior_sigma = posterior_sigma, posterior_beta = posterior_beta, posterior_cdp = posterior_cdp))
   }
 
 }
