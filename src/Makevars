@@ -1,6 +1,6 @@
 ## Uncomment to set the C++ standard explicitly
 ## Set the C++ standard to C++11
-#CXX_STD = C++11  # Use C++11 or later (e.g., C++14, C++17 if required)
+CXX_STD = CXX17
 
 ## Include headers for Rcpp, RcppArmadillo, RcppDist, and RcppProgress
 PKG_CPPFLAGS = -DRCPP_NO_BOUNDS_CHECK -I$(R_HOME)/include -I../inst/include/ -I$(R_HOME)/include/Rcpp -I$(R_HOME)/include/RcppArmadillo -I$(R_HOME)/include/RcppDist -I$(R_HOME)/include/RcppProgress

@@ -1200,7 +1200,7 @@ inline void cdp_sams_attempt(const cdp_units& U, Rcpp::IntegerVector& cluster, c
 // [log N^L, 2 log N^U]; 3 one-sided orbit domain ls <= 0); never set by cdp_control().
 struct cdp_opts { double sams = 0, sams_H = 0, sams_anchor = 2, mmix = 0, mmix_slice = 0, mmix_prior = 1, mmix_sd = 0.7, smix = 0, smix_slice = 0, smix_sd = 0.15, fast = 0, kres = 0, neg = 0; };
 inline cdp_opts cdp_read_opts(const Rcpp::List& parameters){
-  Rcpp::List g; if(parameters.containsElementNamed("cdp") && !Rf_isNull(parameters["cdp"])) g = Rcpp::List(parameters["cdp"]);
+  Rcpp::List g; if(parameters.containsElementNamed("cdp") && !Rf_isNull(parameters["cdp"])) g = Rcpp::as<Rcpp::List>(parameters["cdp"]);
   cdp_opts o;
   o.sams = cdp_opt(g, "sams", 0); o.sams_H = cdp_opt(g, "sams_H", 0); o.sams_anchor = cdp_opt(g, "sams_anchor", 2);
   o.mmix = cdp_opt(g, "mmix", 0); o.mmix_slice = cdp_opt(g, "mmix_slice", 0); o.mmix_prior = cdp_opt(g, "mmix_prior", 1); o.mmix_sd = cdp_opt(g, "mmix_sd", 0.7);
@@ -1472,7 +1472,7 @@ inline Rcpp::List cdp_scale_draw(const arma::mat& X, Rcpp::List tau){
 
 // residual block (observed points X, N x p): the sweep with the homogeneous units, then the scale draw
 inline Rcpp::List update_DP_normal_exact(Rcpp::NumericMatrix X, Rcpp::List tau, double L, double U){
-  const cdp_opts O = cdp_read_opts(Rcpp::List(tau["parameters"]));
+  const cdp_opts O = cdp_read_opts(Rcpp::as<Rcpp::List>(tau["parameters"]));
   cdp_hunits units(Rcpp::as<arma::mat>(X)); cdp_work wk;
   tau = cdp_sweep(units, tau, L, U, O, &wk);
   return cdp_scale_draw(units.X, tau);
@@ -1491,7 +1491,7 @@ inline std::vector<int> cdp_row_index(const Rcpp::CharacterVector& subject_id, c
 // (cdp_scale_draw with X = b).
 inline Rcpp::List cdp_update_re(const Rcpp::NumericVector& r, const Rcpp::NumericMatrix& Z, const std::vector<int>& row_sub, int nsub, double sigma,
                                 Rcpp::List B_tau, double L = 0.0, double U = 0.5, cdp_work* wk = nullptr){
-  const cdp_opts O = cdp_read_opts(Rcpp::List(B_tau["parameters"]));
+  const cdp_opts O = cdp_read_opts(Rcpp::as<Rcpp::List>(B_tau["parameters"]));
   cdp_gunits units; units.init(r.begin(), Z, row_sub, nsub, sigma);
   cdp_work w_loc;
   return cdp_sweep(units, B_tau, L, U, O, wk ? wk : &w_loc);
@@ -1713,7 +1713,7 @@ inline Rcpp::List cdp_shape_slice(const cdp_gunits& U, Rcpp::List tau, arma::mat
 // smix_slice = 2: the scalar orbit with b (cdp_orbit_b_slice); 3: the scalar orbit, then the shape generators (cdp_shape_slice).
 inline Rcpp::List cdp_orbit_b(const Rcpp::NumericVector& r, const Rcpp::NumericMatrix& Z, const std::vector<int>& row_sub, int nsub, double sigma,
                               Rcpp::List B_tau, Rcpp::NumericMatrix& B){
-  const cdp_opts O = cdp_read_opts(Rcpp::List(B_tau["parameters"]));
+  const cdp_opts O = cdp_read_opts(Rcpp::as<Rcpp::List>(B_tau["parameters"]));
   if((int)O.smix_slice < 2) return B_tau;
   cdp_gunits units; units.init(r.begin(), Z, row_sub, nsub, sigma);
   arma::mat Bm = Rcpp::as<arma::mat>(B);
