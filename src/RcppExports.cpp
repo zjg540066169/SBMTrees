@@ -205,8 +205,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // sequential_imputation_cpp
-List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees, bool binary_outcome, int nburn, int npost, int skip, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol, int ncores, int ntrees, double k, double pi_CDP, double correct_prob, Nullable<List> cdp_control);
-RcppExport SEXP _SBMTrees_sequential_imputation_cpp(SEXP XSEXP, SEXP YSEXP, SEXP typeSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP RSEXP, SEXP outcome_BMTreesSEXP, SEXP binary_outcomeSEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP skipSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP, SEXP ncoresSEXP, SEXP ntreesSEXP, SEXP kSEXP, SEXP pi_CDPSEXP, SEXP correct_probSEXP, SEXP cdp_controlSEXP) {
+List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees, bool binary_outcome, int nburn, int npost, int skip, bool verbose, bool CDP_residual, bool CDP_re, Nullable<long> seed, double tol, int ncores, int ntrees, double k, double pi_CDP, double correct_prob, Nullable<List> cdp_control, Nullable<LogicalVector> time_invariant);
+RcppExport SEXP _SBMTrees_sequential_imputation_cpp(SEXP XSEXP, SEXP YSEXP, SEXP typeSEXP, SEXP ZSEXP, SEXP subject_idSEXP, SEXP RSEXP, SEXP outcome_BMTreesSEXP, SEXP binary_outcomeSEXP, SEXP nburnSEXP, SEXP npostSEXP, SEXP skipSEXP, SEXP verboseSEXP, SEXP CDP_residualSEXP, SEXP CDP_reSEXP, SEXP seedSEXP, SEXP tolSEXP, SEXP ncoresSEXP, SEXP ntreesSEXP, SEXP kSEXP, SEXP pi_CDPSEXP, SEXP correct_probSEXP, SEXP cdp_controlSEXP, SEXP time_invariantSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -232,7 +232,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type pi_CDP(pi_CDPSEXP);
     Rcpp::traits::input_parameter< double >::type correct_prob(correct_probSEXP);
     Rcpp::traits::input_parameter< Nullable<List> >::type cdp_control(cdp_controlSEXP);
-    rcpp_result_gen = Rcpp::wrap(sequential_imputation_cpp(X, Y, type, Z, subject_id, R, outcome_BMTrees, binary_outcome, nburn, npost, skip, verbose, CDP_residual, CDP_re, seed, tol, ncores, ntrees, k, pi_CDP, correct_prob, cdp_control));
+    Rcpp::traits::input_parameter< Nullable<LogicalVector> >::type time_invariant(time_invariantSEXP);
+    rcpp_result_gen = Rcpp::wrap(sequential_imputation_cpp(X, Y, type, Z, subject_id, R, outcome_BMTrees, binary_outcome, nburn, npost, skip, verbose, CDP_residual, CDP_re, seed, tol, ncores, ntrees, k, pi_CDP, correct_prob, cdp_control, time_invariant));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -847,7 +848,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_SBMTrees_DP_sampler", (DL_FUNC) &_SBMTrees_DP_sampler, 2},
     {"_SBMTrees_bart_train", (DL_FUNC) &_SBMTrees_bart_train, 5},
     {"_SBMTrees_BCART_mcmc", (DL_FUNC) &_SBMTrees_BCART_mcmc, 13},
-    {"_SBMTrees_sequential_imputation_cpp", (DL_FUNC) &_SBMTrees_sequential_imputation_cpp, 22},
+    {"_SBMTrees_sequential_imputation_cpp", (DL_FUNC) &_SBMTrees_sequential_imputation_cpp, 23},
     {"_SBMTrees_BMTrees_mcmc", (DL_FUNC) &_SBMTrees_BMTrees_mcmc, 17},
     {"_SBMTrees_BMLMM_mcmc", (DL_FUNC) &_SBMTrees_BMLMM_mcmc, 14},
     {"_SBMTrees_test_updateB_moments", (DL_FUNC) &_SBMTrees_test_updateB_moments, 6},

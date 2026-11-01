@@ -56,6 +56,8 @@
 #include <ctime>
 #include <thread>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 // rk_* implementations come from BART/randomkit.cpp, which sourceCpp (and
 // R CMD SHLIB) compiles as its own translation unit from the source tree.
 
@@ -74,7 +76,7 @@ using namespace Rcpp;
 
 
 // [[Rcpp::export]]
-List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees = true, bool binary_outcome = false, int nburn = 0, int npost = 3, int skip = 1, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-20, int ncores = 0, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, double correct_prob = 0, Nullable<List> cdp_control = R_NilValue) {
+List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector type, NumericMatrix Z, CharacterVector subject_id, LogicalMatrix R, bool outcome_BMTrees = true, bool binary_outcome = false, int nburn = 0, int npost = 3, int skip = 1, bool verbose = true, bool CDP_residual = false, bool CDP_re = false, Nullable<long> seed = R_NilValue, double tol = 1e-20, int ncores = 0, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, double correct_prob = 0, Nullable<List> cdp_control = R_NilValue, Nullable<LogicalVector> time_invariant = R_NilValue) {
   //Rcpp::Environment base("package:base");
   //Rcpp::Environment G = Rcpp::Environment::global_env();
 
@@ -120,6 +122,200 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
 
   bool intercept = (sum(R(_, 0)) == 0) && (0 == sd(X(_, 0)));
   CharacterVector X_names = colnames(X);
+
+  // ---- time-invariant (subject-level) covariates, 2026-11-01 ---------------------------------------------------------------
+  // time_invariant[c] marks column c as one value per subject. The R wrapper orders the columns as C (time-invariant and fully
+  // observed, incl. the intercept) -> S (time-invariant with missing values) -> visit-level columns -> Y, and fills every row
+  // of a subject with its observed value, so for an S column the missingness indicator is constant within subject. An S
+  // column gets a subject-level model (one row per subject, no random effects: bmtrees with no_re) and is imputed ONCE per
+  // subject, with the likelihood of every later variable summed over the subject's rows; the visit-level loop skips it.
+  // Without missing time-invariant covariates (n_S = 0) nothing below changes the sampler.
+  LogicalVector ti(p, false);
+  if(time_invariant.isNotNull()){
+    ti = LogicalVector(time_invariant.get());
+    if(ti.length() != p) Rcpp::stop("time_invariant must have one entry per column of X");
+  }
+  std::vector<int> S_cols;
+  int first_visit_col = p;
+  for(int c = 0; c < p; ++c){
+    if(ti[c]){ if(sum(R(_, c)) > 0) S_cols.push_back(c); }
+    else if(first_visit_col == p) first_visit_col = c;
+  }
+  const int n_S = (int)S_cols.size();
+  if(n_S > 0){   // the layout matters only then (without missing time-invariant covariates the R wrapper keeps the old ordering)
+    if(S_cols[0] == 0) Rcpp::stop("a time-invariant covariate with missing values cannot be the first column");
+    for(int c = first_visit_col; c < p; ++c) if(ti[c]) Rcpp::stop("time-invariant covariates must precede every visit-level covariate");
+    for(int c = S_cols[0]; c < first_visit_col; ++c) if(sum(R(_, c)) == 0) Rcpp::stop("fully observed time-invariant covariates must precede the time-invariant ones with missing values");
+  }
+  if(n_S > 0 && correct_prob > 0) Rcpp::stop("correct_prob > 0 is not supported with missing time-invariant covariates");
+  std::unordered_map<std::string, int> subj_index = create_subject_to_B(subject_id);   // subjects in order of first appearance
+  const int n_subj = (int)subj_index.size();
+  std::vector<std::vector<int>> rows_of(n_subj);
+  IntegerVector first_row(n_subj, -1);
+  for(int k2 = 0; k2 < n; ++k2){ int s = subj_index[std::string(subject_id[k2])]; rows_of[s].push_back(k2); if(first_row[s] < 0) first_row[s] = k2; }
+  CharacterVector subj_names(n_subj);
+  for(auto& kv : subj_index) subj_names[kv.second] = kv.first;
+  NumericMatrix Xs(n_subj, p);                       // subject-level copy of X: the first row of every subject
+  for(int s = 0; s < n_subj; ++s) for(int j = 0; j < p; ++j) Xs(s, j) = X(first_row[s], j);
+  NumericMatrix Z0(n_subj, 1);                       // zero random-effects design of the subject-level models
+  // per-row random-effects design and subject id as C++ objects, built once (2026-11-01; previously allocated at every density evaluation)
+  std::vector<NumericVector> Zrow(n); std::vector<std::string> sid(n);
+  for(int k2 = 0; k2 < n; ++k2){ Zrow[k2] = Z(k2, _); sid[k2] = std::string(subject_id[k2]); }
+  std::vector<std::string> subj_str(n_subj);
+  for(int s = 0; s < n_subj; ++s) subj_str[s] = std::string(subj_names[s]);
+  IntegerVector sid_all = seqC(0, n_subj - 1);       // row ids of the subject-level models = subject index
+  for(int c = 0; c < p; ++c) if(ti[c]) for(int s = 0; s < n_subj; ++s) for(int k2 : rows_of[s])
+    if(X(k2, c) != Xs(s, c) || R(k2, c) != R(first_row[s], c)) Rcpp::stop("time-invariant column %d is not constant within subject", c + 1);
+  if(n_S > 0 && verbose) Rcout << "time-invariant covariates with missing values: " << n_S << " (imputed once per subject)" << std::endl;
+
+  // ---- threaded predictions in the imputation step (2026-11-01) ------------------------------------------------------------
+  // With ncores > 1 the predict_fix calls of one block (one per model: the column's own model, the downstream covariate
+  // models, the outcome model) run in worker threads, pure C++ into preallocated buffers, with the same arithmetic as the
+  // serial path, so the results are bitwise identical to ncores = 1; every random draw stays on this thread in its original
+  // order. SBMTREES_PAR_IMPUTE_ONLY=1 keeps the tree updates serial and threads only this step (for that check).
+  const char* par_env = std::getenv("SBMTREES_PAR_IMPUTE_ONLY");
+  const bool par_impute_only = (par_env != nullptr) && std::string(par_env) == "1";
+  const int ncores_update = par_impute_only ? 1 : ncores;
+  double secs_update = 0.0, secs_impute = 0.0, secs_pred = 0.0, secs_dens = 0.0, secs_prop = 0.0;   // parts of the imputation step: prediction batches, density loops, proposals (draw + proposal density)
+  struct PredJob { bm* model; NumericMatrix X; NumericVector out; };
+  // joins the threads of a pool when its scope unwinds early (thread creation failed, an exception on the main thread): the
+  // destructor of a vector of joinable std::thread objects would otherwise call std::terminate
+  struct PoolJoiner { std::vector<std::thread>& p; ~PoolJoiner(){ for(auto& th : p) if(th.joinable()) th.join(); } };
+  // row blocks of the threaded density loops: about four blocks per thread (rows differ in cost, Case 1 vs Case 2), at least 16 rows
+  auto block_size = [&](size_t nr){ return std::max<size_t>(16, (nr + 4 * (size_t)ncores - 1) / (4 * (size_t)ncores)); };
+  // Table 1 densities of one model on a set of rows (global row ids), values yv and fixed parts fv: serial in row order when
+  // ncores = 1, else in row blocks on worker threads (Cases 1 and 2, no R API), the Case 3 rows afterwards on this thread.
+  auto run_densities = [&](bm* model, const std::vector<int>& rows, const std::vector<double>& yv, const NumericVector& fv, std::vector<double>& out){
+    const auto t_d0 = std::chrono::steady_clock::now();
+    struct DensTimer { const std::chrono::steady_clock::time_point& t0; double& acc; ~DensTimer(){ acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } dens_timer{t_d0, secs_dens};
+    const size_t nr = rows.size(); out.assign(nr, 0.0);
+    if(ncores <= 1 || nr < 64){
+      for(size_t t = 0; t < nr; ++t) out[t] = model->predict_probability_log(yv[t], fv[t], Zrow[rows[t]], sid[rows[t]], rows[t]);
+      return;
+    }
+    model->refresh_density_cache();
+    std::vector<char> done(nr, 0);
+    const size_t blk = block_size(nr), nblk = (nr + blk - 1) / blk;
+    const int nt = std::min((int)nblk, ncores);
+    std::atomic<size_t> next_blk(0);
+    std::atomic<bool> thread_err(false);
+    {
+      std::vector<std::thread> pool; PoolJoiner joiner{pool}; pool.reserve(nt);
+      for(int t = 0; t < nt; ++t)
+        pool.emplace_back([&]{
+          try {
+            size_t b;
+            while((b = next_blk.fetch_add(1)) < nblk){
+              const size_t lo = b * blk, hi = std::min(nr, lo + blk);
+              for(size_t t2 = lo; t2 < hi; ++t2){
+                double v;
+                if(model->density_ts(yv[t2], fv[t2], Zrow[rows[t2]], sid[rows[t2]], rows[t2], v)){ out[t2] = v; done[t2] = 1; }
+              }
+            }
+          } catch (...) { thread_err = true; }
+        });
+    }
+    if(thread_err) Rcpp::stop("Error inside the threaded density evaluation.");
+    for(size_t t = 0; t < nr; ++t) if(!done[t]) out[t] = model->predict_probability_log(yv[t], fv[t], Zrow[rows[t]], sid[rows[t]], rows[t]);
+  };
+  // proposal densities of one (continuous) model at the proposed and at the current values of its missing rows
+  auto run_proposal_densities = [&](bm* model, const std::vector<int>& rows, const std::vector<double>& y_new, const std::vector<double>& y_cur,
+                                    const NumericVector& fv, std::vector<double>& q_new, std::vector<double>& q_cur){
+    const size_t nr = rows.size(); q_new.assign(nr, 0.0); q_cur.assign(nr, 0.0);
+    if(ncores <= 1 || nr < 64){
+      for(size_t t = 0; t < nr; ++t){
+        q_new[t] = model->proposal_log_density(y_new[t], fv[t], Zrow[rows[t]], sid[rows[t]], rows[t]);
+        q_cur[t] = model->proposal_log_density(y_cur[t], fv[t], Zrow[rows[t]], sid[rows[t]], rows[t]);
+      }
+      return;
+    }
+    model->refresh_density_cache();
+    std::vector<double> zSz(nr), zS0z(nr);
+    for(size_t t = 0; t < nr; ++t) model->proposal_quad_forms(Zrow[rows[t]], zSz[t], zS0z[t]);
+    std::vector<char> done(nr, 0);
+    const size_t blk = block_size(nr), nblk = (nr + blk - 1) / blk;
+    const int nt = std::min((int)nblk, ncores);
+    std::atomic<size_t> next_blk(0);
+    std::atomic<bool> thread_err(false);
+    {
+      std::vector<std::thread> pool; PoolJoiner joiner{pool}; pool.reserve(nt);
+      for(int t = 0; t < nt; ++t)
+        pool.emplace_back([&]{
+          try {
+            size_t b;
+            while((b = next_blk.fetch_add(1)) < nblk){
+              const size_t lo = b * blk, hi = std::min(nr, lo + blk);
+              for(size_t t2 = lo; t2 < hi; ++t2){
+                double v1, v2;
+                if(model->proposal_ts(y_new[t2], fv[t2], Zrow[rows[t2]], sid[rows[t2]], rows[t2], zSz[t2], zS0z[t2], v1) &&
+                   model->proposal_ts(y_cur[t2], fv[t2], Zrow[rows[t2]], sid[rows[t2]], rows[t2], zSz[t2], zS0z[t2], v2)){ q_new[t2] = v1; q_cur[t2] = v2; done[t2] = 1; }
+              }
+            }
+          } catch (...) { thread_err = true; }
+        });
+    }
+    if(thread_err) Rcpp::stop("Error inside the threaded proposal-density evaluation.");
+    for(size_t t = 0; t < nr; ++t) if(!done[t]){
+      q_new[t] = model->proposal_log_density(y_new[t], fv[t], Zrow[rows[t]], sid[rows[t]], rows[t]);
+      q_cur[t] = model->proposal_log_density(y_cur[t], fv[t], Zrow[rows[t]], sid[rows[t]], rows[t]);
+    }
+  };
+  auto run_predictions = [&](std::vector<PredJob>& jobs){
+    const auto t_pred0 = std::chrono::steady_clock::now();
+    struct PredTimer { const std::chrono::steady_clock::time_point& t0; double& acc; ~PredTimer(){ acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } pred_timer{t_pred0, secs_pred};
+    if(ncores <= 1 || jobs.size() < 2){ for(auto& jb : jobs) jb.out = jb.model->predict_fix(jb.X); return; }
+    const size_t J = jobs.size();
+    std::vector<std::vector<double>> xt(J), res(J);
+    std::vector<size_t> todo;
+    for(size_t j = 0; j < J; ++j){
+      if(!jobs[j].model->predict_fix_threadable()) continue;
+      const int nr = jobs[j].X.nrow(), nc = jobs[j].X.ncol();
+      xt[j].resize((size_t)nr * nc); res[j].resize(nr);
+      for(int r2 = 0; r2 < nr; ++r2) for(int c2 = 0; c2 < nc; ++c2) xt[j][(size_t)r2 * nc + c2] = jobs[j].X(r2, c2);
+      todo.push_back(j);
+    }
+    if(todo.size() >= 2){
+      const int nt = std::min((int)todo.size(), ncores);
+      std::atomic<size_t> next_job(0);
+      std::atomic<bool> thread_err(false);
+      std::vector<std::thread> pool; PoolJoiner joiner{pool}; pool.reserve(nt);
+      for(int t = 0; t < nt; ++t)
+        pool.emplace_back([&]{
+          size_t q;
+          while((q = next_job.fetch_add(1)) < todo.size()){
+            try { const size_t j = todo[q]; jobs[j].model->predict_fix_into(xt[j].data(), res[j].size(), res[j].data()); }
+            catch (...) { thread_err = true; }
+          }
+        });
+      for(auto& th : pool) th.join();
+      if(thread_err) Rcpp::stop("Error inside threaded prediction.");
+    }else{
+      for(size_t j : todo) jobs[j].model->predict_fix_into(xt[j].data(), res[j].size(), res[j].data());
+    }
+    for(size_t j = 0; j < J; ++j){
+      if(res[j].size()) jobs[j].out = NumericVector(res[j].begin(), res[j].end());
+      else jobs[j].out = jobs[j].model->predict_fix(jobs[j].X);   // e.g. the linear outcome model: on this thread, as before
+    }
+    if(std::getenv("SBMTREES_CHECK_PAR") != nullptr){   // debugging: compare the threaded predictions with the serial ones
+      for(size_t j = 0; j < J; ++j) if(res[j].size()){
+        NumericVector ref = jobs[j].model->predict_fix(jobs[j].X); double md = 0; int first = -1;
+        for(int k2 = 0; k2 < ref.length(); ++k2){ double dd = std::fabs(ref[k2] - jobs[j].out[k2]); if(dd > md) md = dd; if(dd > 0 && first < 0) first = k2; }
+        if(md > 0) Rcout << "CHECK_PAR job " << j << " rows " << ref.length() << " cols " << jobs[j].X.ncol() << " max diff " << md << " first at " << first << " ref " << ref[first] << " thr " << jobs[j].out[first] << std::endl;
+      }
+    }
+  };
+  // Which covariate models are fitted and updated (model i is the conditional model of column i + 1; the outcome model always
+  // exists): a column with missing values; every column when outliers are corrected; every visit-level column when some
+  // time-invariant column has missing values (its likelihood enters the subject-level draw); and a fully observed column that
+  // comes after a column with missing values (possible with reordering = FALSE), whose model is evaluated downstream of that
+  // column's update.
+  std::vector<bool> has_model(p, true);
+  { bool missing_before = false;
+    for(int i = 0; i < p - 1; ++i){
+      const bool miss_i = sum(R(_, i + 1)) > 0;
+      has_model[i] = (correct_prob > 0) || miss_i || (n_S > 0 && !ti[i + 1]) || missing_before;
+      if(miss_i) missing_before = true;
+    } }
   if (true){
     Rcout << "Start initializing models" << std::endl;
     Rcout << std::endl;
@@ -141,6 +337,21 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       break;
     }
 
+    if(ti[i + 1] && sum(R(_, i + 1)) > 0){
+      // S column: subject-level model, rows = the subjects with the value observed, predictors = columns 0..i of Xs, Z = 0, no random effects
+      LogicalVector obs_s(n_subj);
+      for(int s = 0; s < n_subj; ++s) obs_s[s] = !R(first_row[s], i + 1);
+      NumericMatrix Xs_t = Xs(_, Range(0, i));
+      NumericMatrix Xs_train = row_matrix(Xs_t, obs_s);
+      NumericVector ys = Xs(_, i + 1);
+      NumericVector ys_train = ys[obs_s];
+      NumericMatrix Z0_train = row_matrix(Z0, obs_s);
+      CharacterVector sid_train = subj_names[obs_s];
+      IntegerVector rid_train = sid_all[obs_s];
+      bool bin_s = (type[i + 1] == true);
+      chain_collection.push_back(new bmtrees(clone(ys_train), clone(Xs_train), clone(Z0_train), clone(sid_train), clone(rid_train), bin_s, CDP_residual, false, tol, ntrees, bin_s ? 2.0 : k, pi_CDP, true, cdp_control, true));
+      continue;
+    }
     NumericMatrix X_t = X(_, Range(0,i));
     NumericMatrix X_train = row_matrix(X_t, !R(_,i+1));
     NumericVector y_t = X(_, i + 1);
@@ -149,9 +360,9 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     CharacterVector subject_id_train = subject_id[!R(_,i+1)];
     IntegerVector row_id_obs = seqC(0, y_t.length() - 1)[!R(_,i+1)];
     if(type[i+1] == true){
-      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), true, CDP_residual, CDP_re, tol, ntrees, 2.0, pi_CDP, (correct_prob > 0) || sum(R(_,i+1)), cdp_control));
+      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), true, CDP_residual, CDP_re, tol, ntrees, 2.0, pi_CDP, has_model[i], cdp_control));
     }else{
-      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), false, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, (correct_prob > 0) || sum(R(_,i+1)), cdp_control));
+      chain_collection.push_back(new bmtrees(clone(y_train), clone(X_train), clone(Z_train), clone(subject_id_train), clone(row_id_obs), false, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, has_model[i], cdp_control));
     }
 
   }
@@ -162,7 +373,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     Rcout << std::endl;
   }
 
-  if(ncores > 1){
+  if(ncores_update > 1){
     // Seed each model's rk stream from the R RNG while still serial, so the
     // threaded tree updates are reproducible given the R seed.
     for(size_t c = 0; c < chain_collection.size(); ++c)
@@ -180,6 +391,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       skip_indicator = skip_indicator + 1;
     }
 
+    const auto t_iter0 = std::chrono::steady_clock::now();
     // start to update model
     if(verbose){
       Rcout << "*********************************************" << std::endl;
@@ -195,8 +407,18 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         NumericVector y_train = Y[Y_obs_ind];
 
         chain_collection[i]->update_X_Y(clone(X_train), clone(y_train));
+      }else if(ti[i + 1]){
+        if(sum(R(_, i + 1)) != 0){   // S column: subject-level rows with the current imputed values of the preceding columns
+          LogicalVector obs_s(n_subj);
+          for(int s = 0; s < n_subj; ++s) obs_s[s] = !R(first_row[s], i + 1);
+          NumericMatrix Xs_t = Xs(_, Range(0, i));
+          NumericMatrix Xs_train = row_matrix(Xs_t, obs_s);
+          NumericVector ys = Xs(_, i + 1);
+          NumericVector ys_train = ys[obs_s];
+          chain_collection[i]->update_X_Y(clone(Xs_train), clone(ys_train));
+        }
       }else{
-        if(sum(R(_, i + 1)) != 0){
+        if(has_model[i]){   // visit-level column with a conditional model (see has_model): rows with the value observed, current predictors
           NumericMatrix X_t = X(_, Range(0,i));
           NumericMatrix X_train = row_matrix(X_t, !R(_,i+1));
           NumericVector y_t = X(_, i + 1);
@@ -208,7 +430,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     }
 
 
-    if(ncores > 1){
+    if(ncores_update > 1){
       // Threaded update: only the BART draws (pure C++, per-model rk streams)
       // run in the worker pool; every R-API step (set_data prep, Rcpp
       // finalize, DP/B updates, posterior recording) stays on this thread.
@@ -216,16 +438,16 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       for(int i = 0; i < p; ++i){
         if(i == p - 1)
           todo.push_back(i);
-        else if(sum(R(_, i + 1)) != 0 || (correct_prob > 0))
+        else if(has_model[i])
           todo.push_back(i);
       }
       for(size_t j = 0; j < todo.size(); ++j)
         chain_collection[todo[j]]->update_tree_prep();
       {
-        int nt = std::min((int)todo.size(), ncores);
+        int nt = std::min((int)todo.size(), ncores_update);
         std::atomic<size_t> next_job(0);
         std::atomic<bool> thread_err(false);
-        std::vector<std::thread> pool;
+        std::vector<std::thread> pool; PoolJoiner joiner{pool}; pool.reserve(nt);
         for(int t = 0; t < nt; ++t)
           pool.emplace_back([&]{
             size_t j;
@@ -284,7 +506,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         if(correct_prob > 0)
          replace = replace_column(replace, p - 1, Y_obs_ind, chain_collection[p - 1]->replace_indicator(correct_prob));
       }else{
-        if(sum(R(_, i + 1)) != 0 || (correct_prob > 0)){
+        if(has_model[i]){
           if(verbose)
             Rcout << "fit model for " << i + 1 + int(!intercept) << "th covariates" << std::endl;
           chain_collection[i]->update_all(false);
@@ -295,11 +517,107 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
     }
     }
 
+    const auto t_mid = std::chrono::steady_clock::now();
+    secs_update += std::chrono::duration<double>(t_mid - t_iter0).count();
     if(verbose){
       Rcout << "Finish model training" << std::endl;
       Rcout << std::endl;
       Rcout << "Start imputation:" << std::endl;
     }
+
+    // ---- time-invariant covariates with missing values: one draw per subject (2026-11-01) ----
+    // Target: the full conditional of the subject's value = its own (subject-level) model x the later time-invariant models
+    // (one term each) x every visit-level model and the outcome model at every row of the subject (their current values,
+    // imputed or observed). Binary: Gibbs between the current and the flipped value, exactly as the visit-level update
+    // (Table 1 densities). Continuous: the MH step of the visit-level update (proposal = the draw of Sec 2.2.4 from the own
+    // model, target = Table 1, no cancellation assumed), one proposal per subject. The draw is written to every row.
+    for(int c : S_cols){
+      const int im = c - 1;                                   // model index of column c
+      std::vector<int> Ms;
+      for(int s = 0; s < n_subj; ++s) if(R(first_row[s], c)) Ms.push_back(s);
+      const int nM = (int)Ms.size();
+      if(nM == 0) continue;
+      std::vector<int> rowsM, owner;                          // the rows of these subjects and, per row, its index in Ms
+      for(int t = 0; t < nM; ++t) for(int k2 : rows_of[Ms[t]]){ rowsM.push_back(k2); owner.push_back(t); }
+      const int nR = (int)rowsM.size();
+      NumericVector z0(1);                                    // Z = 0 of the subject-level models
+      // total log-likelihood of everything downstream, per subject, with column c set to vals (also returns the own model's f at the subject rows)
+      auto loglik = [&](const NumericVector& vals, NumericVector& self_fx) -> NumericVector {
+        NumericVector out(nM);
+        NumericMatrix XsM(nM, p);
+        for(int t = 0; t < nM; ++t){ for(int j = 0; j < p; ++j) XsM(t, j) = Xs(Ms[t], j); XsM(t, c) = vals[t]; }
+        NumericMatrix XM(nR, p);
+        for(int u = 0; u < nR; ++u){ for(int j = 0; j < p; ++j) XM(u, j) = X(rowsM[u], j); XM(u, c) = vals[owner[u]]; }
+        // predictions of every model that depends on the column, one batch (threaded when ncores > 1)
+        std::vector<PredJob> jb;
+        { NumericMatrix XsM_c = XsM(_, Range(0, c - 1)); jb.push_back({chain_collection[im], XsM_c, NumericVector()}); }
+        std::vector<int> later;
+        for(int h : S_cols) if(h > c){ later.push_back(h); NumericMatrix XsM_h = XsM(_, Range(0, h - 1)); jb.push_back({chain_collection[h - 1], XsM_h, NumericVector()}); }
+        for(int v = first_visit_col; v < p; ++v){ NumericMatrix XM_v = XM(_, Range(0, v - 1)); jb.push_back({chain_collection[v - 1], XM_v, NumericVector()}); }
+        jb.push_back({chain_collection[p - 1], XM, NumericVector()});
+        run_predictions(jb);
+        size_t q = 0;
+        { // the column's own model (one term per subject)
+          self_fx = jb[q++].out;
+          for(int t = 0; t < nM; ++t) out[t] += chain_collection[im]->predict_probability_log(vals[t], self_fx[t], z0, subj_str[Ms[t]], Ms[t]);
+        }
+        for(int h : later){   // later time-invariant columns with missing values (one term per subject)
+          NumericVector fh = jb[q++].out;
+          for(int t = 0; t < nM; ++t) out[t] += chain_collection[h - 1]->predict_probability_log(XsM(t, h), fh[t], z0, subj_str[Ms[t]], Ms[t]);
+        }
+        std::vector<double> yv(nR), dens;
+        for(int v = first_visit_col; v < p; ++v){   // every visit-level column (fully observed ones included): one term per row
+          for(int u = 0; u < nR; ++u) yv[u] = XM(u, v);
+          run_densities(chain_collection[v - 1], rowsM, yv, jb[q++].out, dens);
+          for(int u = 0; u < nR; ++u) out[owner[u]] += dens[u];
+        }
+        { // the outcome model: one term per row
+          for(int u = 0; u < nR; ++u) yv[u] = Y[rowsM[u]];
+          run_densities(chain_collection[p - 1], rowsM, yv, jb[q++].out, dens);
+          for(int u = 0; u < nR; ++u) out[owner[u]] += dens[u];
+        }
+        return out;
+      };
+      NumericVector cur(nM), alt(nM);
+      for(int t = 0; t < nM; ++t) cur[t] = Xs(Ms[t], c);
+      const bool bin_c = (type[c] == true);
+      if(bin_c){
+        for(int t = 0; t < nM; ++t) alt[t] = 1.0 - cur[t];
+      }else{   // the proposal: the draw of Sec 2.2.4 from the column's own model at the subject rows
+        NumericMatrix XsM_c(nM, c);
+        for(int t = 0; t < nM; ++t) for(int j = 0; j < c; ++j) XsM_c(t, j) = Xs(Ms[t], j);
+        CharacterVector sidM(nM); IntegerVector ridM(nM);
+        for(int t = 0; t < nM; ++t){ sidM[t] = subj_names[Ms[t]]; ridM[t] = Ms[t]; }
+        NumericMatrix Z0M(nM, 1);
+        alt = chain_collection[im]->predict_sample(XsM_c, Z0M, sidM, ridM);
+      }
+      NumericVector fx_cur, fx_alt;
+      NumericVector ll_cur = loglik(cur, fx_cur);
+      NumericVector ll_alt = loglik(alt, fx_alt);
+      int changed = 0;
+      for(int t = 0; t < nM; ++t){
+        double val;
+        if(bin_c){
+          const double p_alt = 1.0 / (1.0 + std::exp(ll_cur[t] - ll_alt[t]));   // P(value = alt | rest)
+          const double p1 = (alt[t] == 1.0) ? p_alt : 1.0 - p_alt;
+          val = R::rbinom(1, p1);
+        }else{
+          const std::string& sn = subj_str[Ms[t]];
+          const double la = (ll_alt[t] - chain_collection[im]->proposal_log_density(alt[t], fx_alt[t], z0, sn, Ms[t]))
+                          - (ll_cur[t] - chain_collection[im]->proposal_log_density(cur[t], fx_cur[t], z0, sn, Ms[t]));
+          val = (std::log(runif(1)[0]) < la) ? alt[t] : cur[t];
+        }
+        if(val != cur[t]) ++changed;
+        Xs(Ms[t], c) = val;
+        for(int k2 : rows_of[Ms[t]]) X(k2, c) = val;
+      }
+      if(verbose){
+        std::string nm = as<std::string>(X_names[c]);
+        std::string blank(nm.length() < 30 ? 30 - nm.length() : 1, ' ');
+        Rcout << nm << blank << "time-invariant, replace proportion:" << (double)changed / (double)nM << std::endl;
+      }
+    }
+
     NumericMatrix prob_collection_dom_log(n, p);
     // NumericMatrix prob_collection_num_log_expectation(n, p);
 
@@ -335,6 +653,11 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         std::string blank(30 - as<std::string>(X_names[i+1]).length(), ' ');
         Rcout << X_names[i+1] << blank;
       }
+      if(ti[i + 1]){
+        if(verbose)
+          Rcout << (sum(R(_, i + 1)) > 0 ? "time-invariant: imputed once per subject above." : "No missing data.") << std::endl;
+        continue;
+      }
       if(sum(R(_, i + 1)) == 0 && sum(replace(_, i)) == 0){
         if(verbose)
           Rcout << "No missing data and no outliers." << std::endl;
@@ -355,42 +678,33 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         continue;
       }
 
+      // predictions at the current values on the missing rows: the column's own model, every downstream covariate model and
+      // the outcome model, one batch (threaded when ncores > 1), then the Table 1 densities row by row
+      std::vector<PredJob> jobs_dom;
+      { NumericMatrix Xi = row_matrix(X(_, Range(0, i)), miss_mask); jobs_dom.push_back({chain_collection[i], Xi, NumericVector()}); }   // predictors for X_{i+1}
+      for (int v = i + 2; v < p; ++v) { NumericMatrix Xv = row_matrix(X(_, Range(0, v - 1)), miss_mask); jobs_dom.push_back({chain_collection[v - 1], Xv, NumericVector()}); }
+      { NumericMatrix Xy = row_matrix(X, miss_mask); jobs_dom.push_back({chain_collection[p - 1], Xy, NumericVector()}); }
+      run_predictions(jobs_dom);
+      NumericVector fXi = jobs_dom[0].out;
+      std::vector<int> miss_rows; miss_rows.reserve(n_miss);
+      for (int k = 0; k < n; ++k) if (R(k, i + 1)) miss_rows.push_back(k);
+      std::vector<double> yv(miss_rows.size()), dens;
       { // self model at the current value (Table 1): a Gibbs factor for a binary covariate, part of the MH ratio for a continuous one
-        NumericMatrix Xi = row_matrix(X(_, Range(0, i)), miss_mask);  // predictors for X_{i+1}, missing rows only
-        NumericVector fXi = chain_collection[i]->predict_fix(Xi);
-        int t = 0;
-        for (int k = 0; k < n; ++k) if (R(k, i + 1)) {
-          NumericVector zk = Z(k, _);
-          prob_collection_dom_log(k, i) =
-            chain_collection[i]->predict_probability_log(X(k, i + 1), fXi[t], zk, std::string(subject_id[k]), k);
-          ++t;
-        }
+        for (size_t t = 0; t < miss_rows.size(); ++t) yv[t] = X(miss_rows[t], i + 1);
+        run_densities(chain_collection[i], miss_rows, yv, fXi, dens);
+        for (size_t t = 0; t < miss_rows.size(); ++t) prob_collection_dom_log(miss_rows[t], i) = dens[t];
       }
-
       // downstream covariates: columns v = i+2,...,p-1  (model index = v-1)
       for (int v = i + 2; v < p; ++v) {
-        NumericMatrix X_pred = row_matrix(X(_, Range(0, v - 1)), miss_mask);
-        NumericVector fXv = chain_collection[v - 1]->predict_fix(X_pred);
-
-        int t = 0;
-        for (int k = 0; k < n; ++k) if (R(k, i + 1)) {
-          NumericVector zk = Z(k, _);
-          prob_collection_dom_log(k, v - 1) =
-            chain_collection[v - 1]->predict_probability_log(X(k, v), fXv[t], zk, std::string(subject_id[k]), k);
-          ++t;
-        }
+        for (size_t t = 0; t < miss_rows.size(); ++t) yv[t] = X(miss_rows[t], v);
+        run_densities(chain_collection[v - 1], miss_rows, yv, jobs_dom[v - i - 1].out, dens);
+        for (size_t t = 0; t < miss_rows.size(); ++t) prob_collection_dom_log(miss_rows[t], v - 1) = dens[t];
       }
-
-      // outcome denom (compute fY once)
+      // outcome denom
       {
-        NumericVector fY = chain_collection[p - 1]->predict_fix(row_matrix(X, miss_mask));
-        int t = 0;
-        for (int k = 0; k < n; ++k) if (R(k, i + 1)) {
-          NumericVector zk = Z(k, _);
-          prob_collection_dom_log(k, p - 1) =
-            chain_collection[p - 1]->predict_probability_log(Y[k], fY[t], zk, std::string(subject_id[k]), k);
-          ++t;
-        }
+        for (size_t t = 0; t < miss_rows.size(); ++t) yv[t] = Y[miss_rows[t]];
+        run_densities(chain_collection[p - 1], miss_rows, yv, jobs_dom.back().out, dens);
+        for (size_t t = 0; t < miss_rows.size(); ++t) prob_collection_dom_log(miss_rows[t], p - 1) = dens[t];
       }
 
 
@@ -414,6 +728,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       // current values as fillers (their rows are never evaluated downstream)
       NumericVector new_y_train = clone(y_train);
 
+      const auto t_prop0 = std::chrono::steady_clock::now();
       if(type[i + 1] == 0){
         NumericVector prop_miss = chain_collection[i]->predict_sample(X_train_miss, Z_miss, subject_id_miss, row_id_miss);
         int t = 0;
@@ -421,34 +736,28 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
       }else{
         new_y_train = 1.0 - y_train;
       }
+      secs_prop += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prop0).count();
       //Rcout << 123 << std::endl;
-      NumericVector fX = chain_collection[i]->predict_fix(X_train_miss);
+      NumericVector fX = fXi;   // the own model's f on the missing rows: its predictors are not changed by the proposal (same values as predict_fix(X_train_miss))
       {
-        int t = 0;
-        for(int j = 0; j < n; ++j){
-          if(R(j, i + 1)){
-            NumericVector zj = Z(j, _);
-            prob_collection_num_log(j,i) = chain_collection[i]->predict_probability_log(new_y_train[j], fX[t], zj, std::string(subject_id[j]), j);
-            ++t;
-          }
-        }
+        for (size_t t = 0; t < miss_rows.size(); ++t) yv[t] = new_y_train[miss_rows[t]];
+        run_densities(chain_collection[i], miss_rows, yv, fX, dens);
+        for (size_t t = 0; t < miss_rows.size(); ++t) prob_collection_num_log(miss_rows[t], i) = dens[t];
       }
       // density of the proposal (the draw of Sec 2.2.4) at the proposed and at the current value: it does not
       // cancel with the self-model term of the target (Table 1) in the MH ratio
       NumericVector q_num_log(n), q_dom_log(n);
       if(type[i + 1] == 0){
-        int t = 0;
-        for(int j = 0; j < n; ++j) if(R(j, i + 1)){
-          NumericVector zj = Z(j, _);
-          q_num_log[j] = chain_collection[i]->proposal_log_density(new_y_train[j], fX[t], zj, std::string(subject_id[j]), j);
-          q_dom_log[j] = chain_collection[i]->proposal_log_density(y_train[j], fX[t], zj, std::string(subject_id[j]), j);
-          ++t;
-        }
+        const auto t_q0 = std::chrono::steady_clock::now();
+        std::vector<double> y_new(miss_rows.size()), y_cur(miss_rows.size()), q_new, q_cur;
+        for (size_t t = 0; t < miss_rows.size(); ++t){ y_new[t] = new_y_train[miss_rows[t]]; y_cur[t] = y_train[miss_rows[t]]; }
+        run_proposal_densities(chain_collection[i], miss_rows, y_new, y_cur, fX, q_new, q_cur);
+        for (size_t t = 0; t < miss_rows.size(); ++t){ q_num_log[miss_rows[t]] = q_new[t]; q_dom_log[miss_rows[t]] = q_cur[t]; }
+        secs_prop += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_q0).count();
       }
+      // predictions at the proposed values: every downstream covariate model and the outcome model, one batch
+      std::vector<PredJob> jobs_num;
       for(int j = i + 2; j < p; ++j){
-        if (j >= p){
-          break;
-        }
         NumericMatrix X_predict;
         if (j == i + 2){
           NumericMatrix X_predict_1 = X(_, Range(0, i));
@@ -458,36 +767,32 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
           NumericMatrix X_predict_2 = X(_, Range(i+2, j-1));
           X_predict = cbind(X_predict_1, new_y_train, X_predict_2);
         }
-        NumericVector fX = chain_collection[j - 1]->predict_fix(row_matrix(X_predict, miss_mask));
-        int t = 0;
-        for(int k = 0; k < n; ++k){
-          if(R(k, i + 1)){
-            NumericVector zk = Z(k, _);
-            prob_collection_num_log(k, j - 1) = chain_collection[j - 1]->predict_probability_log(X(k,j), fX[t], zk, std::string(subject_id[k]),  k);
-            ++t;
-          }
-        }
+        NumericMatrix Xj = row_matrix(X_predict, miss_mask);
+        jobs_num.push_back({chain_collection[j - 1], Xj, NumericVector()});
       }
-      NumericMatrix X_predict;
-      if (i + 2 < p){
-        NumericMatrix X_predict_1 = X(_, Range(0, i));
-        NumericMatrix X_predict_2 = X(_, Range(i+2, p-1));
-        X_predict = cbind(X_predict_1, new_y_train, X_predict_2);
-      }else{
-        NumericMatrix X_predict_1 = X(_, Range(0, i));
-        X_predict = cbind(X_predict_1, new_y_train);
-      }
-      fX = chain_collection[p - 1]->predict_fix(row_matrix(X_predict, miss_mask));
       {
-        int t = 0;
-        for(int k = 0; k < n; ++k){
-          //if(R(k, p) || replace(k, p-1)){
-          if(R(k, i + 1)){
-            NumericVector zk = Z(k, _);
-            prob_collection_num_log(k, p - 1) = chain_collection[p - 1]->predict_probability_log(Y[k], fX[t], zk, std::string(subject_id[k]),  k);
-            ++t;
-          }
+        NumericMatrix X_predict;
+        if (i + 2 < p){
+          NumericMatrix X_predict_1 = X(_, Range(0, i));
+          NumericMatrix X_predict_2 = X(_, Range(i+2, p-1));
+          X_predict = cbind(X_predict_1, new_y_train, X_predict_2);
+        }else{
+          NumericMatrix X_predict_1 = X(_, Range(0, i));
+          X_predict = cbind(X_predict_1, new_y_train);
         }
+        NumericMatrix Xy = row_matrix(X_predict, miss_mask);
+        jobs_num.push_back({chain_collection[p - 1], Xy, NumericVector()});
+      }
+      run_predictions(jobs_num);
+      for(int j = i + 2; j < p; ++j){
+        for (size_t t = 0; t < miss_rows.size(); ++t) yv[t] = X(miss_rows[t], j);
+        run_densities(chain_collection[j - 1], miss_rows, yv, jobs_num[j - i - 2].out, dens);
+        for (size_t t = 0; t < miss_rows.size(); ++t) prob_collection_num_log(miss_rows[t], j - 1) = dens[t];
+      }
+      {
+        for (size_t t = 0; t < miss_rows.size(); ++t) yv[t] = Y[miss_rows[t]];
+        run_densities(chain_collection[p - 1], miss_rows, yv, jobs_num.back().out, dens);
+        for (size_t t = 0; t < miss_rows.size(); ++t) prob_collection_num_log(miss_rows[t], p - 1) = dens[t];
       }
 
       //
@@ -555,7 +860,7 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
           missing++;
           bool accept = true;
           if(!binary_outcome){
-            NumericVector zk = Z(k, _); std::string sk = std::string(subject_id[k]);
+            const NumericVector& zk = Zrow[k]; const std::string& sk = sid[k];
             double la = (chain_collection[p - 1]->predict_probability_log(new_y_miss[t], fY[t], zk, sk, k) - chain_collection[p - 1]->proposal_log_density(new_y_miss[t], fY[t], zk, sk, k))
                       - (chain_collection[p - 1]->predict_probability_log(Y[k], fY[t], zk, sk, k) - chain_collection[p - 1]->proposal_log_density(Y[k], fY[t], zk, sk, k));
             accept = log(runif(1)[0]) < la;
@@ -572,12 +877,19 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
         Rcout << "Replace proportion:" << ar << std::endl;
       }
     }
+    {
+      const double s_imp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mid).count();
+      secs_impute += s_imp;
+      if(verbose) Rcout << "iteration seconds: model updates " << std::chrono::duration<double>(t_mid - t_iter0).count() << ", imputation " << s_imp << std::endl;
+    }
     if (skip_indicator == skip){
       imputation_X_DP.push_back(clone(X));
       imputation_Y_DP.push_back(clone(Y));
       skip_indicator = 0;
     }
   }
+  if(verbose) Rcout << "timing: model updates " << secs_update << " s, imputation " << secs_impute << " s (prediction batches " << secs_pred << ", density loops " << secs_dens << ", proposals " << secs_prop << ") (ncores " << ncores << (par_impute_only ? ", imputation step only" : "") << ")" << std::endl;
+  NumericVector timing = NumericVector::create(Named("update_sec") = secs_update, Named("impute_sec") = secs_impute, Named("predict_sec") = secs_pred, Named("density_sec") = secs_dens, Named("proposal_sec") = secs_prop, Named("ncores") = (double)ncores);
 
   for (auto ptr : chain_collection) {
     delete ptr;
@@ -586,11 +898,11 @@ List sequential_imputation_cpp(NumericMatrix X, NumericVector Y, LogicalVector t
 
   if(outcome_BMTrees){
     return List::create(
-      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP, Named("posterior_sigma") = posterior_sigma, Named("posterior_cdp") = posterior_cdp
+      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP, Named("posterior_sigma") = posterior_sigma, Named("posterior_cdp") = posterior_cdp, Named("timing") = timing
     );
   }else{
     return List::create(
-      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP, Named("posterior_beta") = posterior_beta, Named("posterior_sigma") = posterior_sigma, Named("posterior_cdp") = posterior_cdp
+      Named("imputation_X_DP")=imputation_X_DP, Named("imputation_Y_DP")=imputation_Y_DP, Named("posterior_beta") = posterior_beta, Named("posterior_sigma") = posterior_sigma, Named("posterior_cdp") = posterior_cdp, Named("timing") = timing
     );
   }
 

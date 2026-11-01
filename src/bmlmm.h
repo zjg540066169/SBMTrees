@@ -124,7 +124,18 @@ public:
 
   void update_all(bool verbose = false) override{
     if(verbose)
-      Rcout << "update BART" << std::endl;
+      Rcout << "update BMLM" << std::endl;
+    if(binary){   // the probit latent at the start of the update, given the current X, beta, random effects and atoms (2026-11-01; see bmtrees.h)
+      NumericVector f_now = predict_fix(X);
+      for(int i = 0; i < N; ++i){
+        double m_i = f_now[i] + re[i] + tau_samples[i];
+        if(Y_original[i] == 0){
+          Y[i] = -rtnorm(-m_i, 0., sigma, tn_gen);
+        }else{
+          Y[i] = rtnorm(m_i, 0., sigma, tn_gen);
+        }
+      }
+    }
 
     arma::mat copy_X = as_arma_mat(this->X);
     beta = update_beta(copy_X, as_arma_vec(this->Y - re - tau_samples), sigma);
@@ -172,20 +183,10 @@ public:
       Rcout << "update random effects" << std::endl;
     re = cal_random_effects(z, subject_id, B, subject_to_B, Covariance, binary);
 
-    if(binary){
-      for(int i = 0; i < N; ++i){
-        double m_i = lm_pre[i] + re[i] + tau_samples[i];
-        if(Y_original[i] == 0){
-          Y[i] = -rtnorm(-m_i, 0., sigma, tn_gen);
-        }else{
-          Y[i] = rtnorm(m_i, 0., sigma, tn_gen);
-        }
-      }
-      if(verbose)
-        Rcout << "update probit outcome" << std::endl;
-    }
-    row_id_to_re = create_row_id_to_re(row_id, re);
+    // (the probit latent is drawn at the start of the next update; it was drawn here before 2026-11-01)
+    set_row_re(row_id, re);
     new_subject_B.clear();
+    invalidate_density_cache();
   }
 
 

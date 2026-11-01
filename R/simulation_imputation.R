@@ -57,7 +57,7 @@
 #' @importFrom arm invlogit
 #' @importFrom mice md.pattern
 #' @importFrom stats rnorm rbinom rt rlogis
-simulation_imputation = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed = NULL){
+simulation_imputation = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed = NULL, time_invariant = FALSE){
   if(!is.null(seed))
     set.seed(seed)
   n_obs_per_sub = 5
@@ -191,7 +191,20 @@ simulation_imputation = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed 
   }
 
 
-  Y = cbind(10 + 1* X[,1] +1* X[,2] + 1*X[,3] + 1 *X[,4] + 1 *X[,5] + 1 *X[,6] + 1 *X_7 + 1 *X_8 + 1 *X_9 + 1*X_10 + 1*X_11 + 1*X_12)
+  if(time_invariant){
+    # Two time-invariant covariates (2026-11-01), one value per subject, from the first-time-point values of X_1, X_4 (X_13,
+    # continuous) and of X_2, X_6 (X_14, binary), with skew-normal errors (sn::rsn: location 0, scale 1, slant +4 / -4); no
+    # random effects. Both enter Y with coefficient 1 like the other covariates.
+    first = match(1:n_subject, subject_id)
+    x11 = X[first, 1]; x14 = X[first, 4]; x12 = X[first, 2]; x16 = X[first, 6]
+    X_13s = x11 * x14 - 0.5 * x11^2 + as.numeric(sn::rsn(n = n_subject, xi = 0, omega = 1, alpha = 4))
+    X_14s = (x12 * x16 - 0.5 * x12 + as.numeric(sn::rsn(n = n_subject, xi = 0, omega = 1, alpha = -4)) + 0.5) >= 0
+    X_13 = cbind(X_13s[subject_id])
+    X_14 = cbind(X_14s[subject_id])
+  }else{
+    X_13 = cbind(rep(0, n_obs)); X_14 = cbind(rep(0, n_obs))
+  }
+  Y = cbind(10 + 1* X[,1] +1* X[,2] + 1*X[,3] + 1 *X[,4] + 1 *X[,5] + 1 *X[,6] + 1 *X_7 + 1 *X_8 + 1 *X_9 + 1*X_10 + 1*X_11 + 1*X_12 + 1*X_13 + 1*X_14)
   Y = apply(Y, 2, function(X_v){
     if(NNY){
       Bi = sn::rmst(n = n_subject, xi = c(0, 0), Omega = 0.5 * Omega, alpha = c(0, 0), nu = 3)
@@ -251,6 +264,10 @@ simulation_imputation = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed 
     Y = Y[,1]
   )
 
+  if(time_invariant){
+    add_ti = function(d) dplyr::bind_cols(d[, setdiff(names(d), "Y")], dplyr::tibble(X_13 = X_13[,1], X_14 = as.logical(X_14[,1])), d[, "Y"])
+    data_E = add_ti(data_E); data_O = add_ti(data_O)
+  }
   R_7 = logical(n_obs)
   R_8 = logical(n_obs)
   R_9 = logical(n_obs)
@@ -315,12 +332,24 @@ simulation_imputation = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed 
   data_M$X_10[R_10 == 1] = NA
   data_M$X_11[R_11 == 1] = NA
   data_M$X_12[R_12 == 1] = NA
+  if(time_invariant){
+    # missingness of the two time-invariant covariates: one indicator per subject (every row of the subject is missing), MAR on
+    # the first-time-point outcome and one first-time-point covariate, the linear logits of the other covariates; the intercepts
+    # give about 16% missing subjects (2.5 and 1.5, tuned 2026-11-01 on 5 seeds at N = 1000)
+    data_M = add_ti(data_M)
+    y1 = data_O$Y[data_O$trajectory == 1]; x31 = data_O$X_3[data_O$trajectory == 1]; x51 = data_O$X_5[data_O$trajectory == 1]
+    R_13 = rbinom(n = n_subject, size = 1, prob = arm::invlogit(-0.5 * y1 + 2 * x31 + 2.5))
+    R_14 = rbinom(n = n_subject, size = 1, prob = arm::invlogit(-0.5 * y1 + 3 * x51 + 1.5))
+    data_M$X_13[R_13[subject_id] == 1] = NA
+    data_M$X_14[R_14[subject_id] == 1] = NA
+  }
 
 
   R_ltfu = rbinom(n = n_subject, size = 1, prob = arm::invlogit(-9.5 + 0.5 * (data_O$Y[data_O$trajectory == 3]) + 2*data_O$X_1[data_O$trajectory == 3] + 2*data_O$X_2[data_O$trajectory == 3] + 2*data_O$X_3[data_O$trajectory == 3]))
+  drop_cols = if(time_invariant) setdiff(3:ncol(data_M), match(c("X_13", "X_14"), names(data_M))) else 3:ncol(data_M)   # a time-invariant value is known from the earlier visits
   for (i in 1:n_subject) {
     if(R_ltfu[i] == 1){
-      data_M[data_M$subject_id == i & data_M$trajectory %in% c(4,5), 3:(dim(data_M)[2])] = NA
+      data_M[data_M$subject_id == i & data_M$trajectory %in% c(4,5), drop_cols] = NA
     }
   }
   return(list(data_E = data_E, data_M = data_M, data_O = data_O, Z = Z, pair = mice::md.pattern(data_M[,3:dim(data_M)[2]], plot = FALSE)))
@@ -387,7 +416,7 @@ simulation_imputation = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed 
 #' @importFrom arm invlogit
 #' @importFrom mice md.pattern
 #' @importFrom stats rnorm rbinom rt rlogis
-simulation_imputation_LTFU = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed = NULL){
+simulation_imputation_LTFU = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed = NULL, time_invariant = FALSE){
   if(!is.null(seed))
     set.seed(seed)
   n_obs_per_sub = 5
@@ -521,7 +550,20 @@ simulation_imputation_LTFU = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, 
   }
 
 
-  Y = cbind(10 + 1* X[,1] +1* X[,2] + 1*X[,3] + 1 *X[,4] + 1 *X[,5] + 1 *X[,6] + 1 *X_7 + 1 *X_8 + 1 *X_9 + 1*X_10 + 1*X_11 + 1*X_12)
+  if(time_invariant){
+    # Two time-invariant covariates (2026-11-01), one value per subject, from the first-time-point values of X_1, X_4 (X_13,
+    # continuous) and of X_2, X_6 (X_14, binary), with skew-normal errors (sn::rsn: location 0, scale 1, slant +4 / -4); no
+    # random effects. Both enter Y with coefficient 1 like the other covariates.
+    first = match(1:n_subject, subject_id)
+    x11 = X[first, 1]; x14 = X[first, 4]; x12 = X[first, 2]; x16 = X[first, 6]
+    X_13s = x11 * x14 - 0.5 * x11^2 + as.numeric(sn::rsn(n = n_subject, xi = 0, omega = 1, alpha = 4))
+    X_14s = (x12 * x16 - 0.5 * x12 + as.numeric(sn::rsn(n = n_subject, xi = 0, omega = 1, alpha = -4)) + 0.5) >= 0
+    X_13 = cbind(X_13s[subject_id])
+    X_14 = cbind(X_14s[subject_id])
+  }else{
+    X_13 = cbind(rep(0, n_obs)); X_14 = cbind(rep(0, n_obs))
+  }
+  Y = cbind(10 + 1* X[,1] +1* X[,2] + 1*X[,3] + 1 *X[,4] + 1 *X[,5] + 1 *X[,6] + 1 *X_7 + 1 *X_8 + 1 *X_9 + 1*X_10 + 1*X_11 + 1*X_12 + 1*X_13 + 1*X_14)
   Y = apply(Y, 2, function(X_v){
     if(NNY){
       Bi = sn::rmst(n = n_subject, xi = c(0, 0), Omega = Omega * 0.5, alpha = c(0, 0), nu = 3)
@@ -582,6 +624,10 @@ simulation_imputation_LTFU = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, 
     Y = Y[,1]
   )
 
+  if(time_invariant){
+    add_ti = function(d) dplyr::bind_cols(d[, setdiff(names(d), "Y")], dplyr::tibble(X_13 = X_13[,1], X_14 = as.logical(X_14[,1])), d[, "Y"])
+    data_E = add_ti(data_E); data_O = add_ti(data_O)
+  }
   R_7 = logical(n_obs)
   R_8 = logical(n_obs)
   R_9 = logical(n_obs)
@@ -646,13 +692,25 @@ simulation_imputation_LTFU = function(NNY = TRUE, NNX = TRUE, n_subject = 1000, 
   data_M$X_10[R_10 == 1] = NA
   data_M$X_11[R_11 == 1] = NA
   data_M$X_12[R_12 == 1] = NA
+  if(time_invariant){
+    # missingness of the two time-invariant covariates: one indicator per subject (every row of the subject is missing), MAR on
+    # the first-time-point outcome and one first-time-point covariate, the linear logits of the other covariates; the intercepts
+    # give about 16% missing subjects (2.5 and 1.5, tuned 2026-11-01 on 5 seeds at N = 1000)
+    data_M = add_ti(data_M)
+    y1 = data_O$Y[data_O$trajectory == 1]; x31 = data_O$X_3[data_O$trajectory == 1]; x51 = data_O$X_5[data_O$trajectory == 1]
+    R_13 = rbinom(n = n_subject, size = 1, prob = arm::invlogit(-0.5 * y1 + 2 * x31 + 2.5))
+    R_14 = rbinom(n = n_subject, size = 1, prob = arm::invlogit(-0.5 * y1 + 3 * x51 + 1.5))
+    data_M$X_13[R_13[subject_id] == 1] = NA
+    data_M$X_14[R_14[subject_id] == 1] = NA
+  }
   #data_M$Y[R_Y == 1] = NA
 
 
   R_ltfu = rbinom(n = n_subject, size = 1, prob = arm::invlogit(-8.5 + 1 * (data_O$Y[data_O$trajectory == 3]) + 2*data_O$X_1[data_O$trajectory == 3] + 2*data_O$X_2[data_O$trajectory == 3] + 2*data_O$X_3[data_O$trajectory == 3]))
+  drop_cols = if(time_invariant) setdiff(3:ncol(data_M), match(c("X_13", "X_14"), names(data_M))) else 3:ncol(data_M)   # a time-invariant value is known from the earlier visits
   for (i in 1:n_subject) {
     if(R_ltfu[i] == 1){
-      data_M[data_M$subject_id == i & data_M$trajectory %in% c(4,5), 3:(dim(data_M)[2])] = NA
+      data_M[data_M$subject_id == i & data_M$trajectory %in% c(4,5), drop_cols] = NA
     }
   }
   print(mean(R_ltfu))

@@ -123,6 +123,14 @@ apply_locf_nocb <- function(X, subject_id, is_binary) {
 #' @param Z A matrix of complete random predictors. Default: \code{NULL}.
 #' @param subject_id A vector of subject IDs corresponding to the rows of \code{X} and \code{Y}. Can be integer, factor, or character.
 #' @param type A vector indicating whether each covariate in \code{X} is binary (1) or continuous (0).
+#' @param time_invariant The covariates with one value per subject (e.g. baseline smoking status), given as a logical vector
+#' of length \code{ncol(X)}, as column positions (\code{c(1, 2, 4)}) or as column names (\code{c("X_1", "age")}).
+#' Observed values must agree within subject; a subject's observed value fills its other
+#' rows. A time-invariant covariate with missing values is imputed ONCE per subject: its conditional model is fitted on one
+#' row per subject without random effects, the likelihood of all later variables is summed over the subject's observations,
+#' and the draw is shared by all of the subject's rows. When at least one time-invariant covariate has missing values, the
+#' time-invariant covariates are ordered before the time-varying ones (fully observed first).
+#' Default: \code{NULL} (all \code{FALSE}, the original algorithm).
 #' @param binary_outcome A logical value indicating whether the outcome \code{Y} is binary. Default: \code{FALSE}.
 #' @param model A character vector specifying the imputation model for the covariates. Options are \code{"BMTrees"} (default),
 #' \code{"BMTrees_R"} (residual DP), \code{"BMTrees_RE"} (random effect DP), and \code{"mixedBART"}.
@@ -144,7 +152,7 @@ apply_locf_nocb <- function(X, subject_id, is_binary) {
 #' \code{"continuous_desc"}: continuous covariates then binary covariates, each from more to fewer missing values.
 #' @param pi_DP A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.
 #' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
-#' @param ncores Number of threads for the within-iteration BART updates (1 = serial, previous behavior). Default: \code{1}.
+#' @param ncores Number of threads. With \code{ncores > 1} the BART updates of the conditional models run in parallel, and so do the prediction batches and the Table 1 density loops of the imputation step. Every random draw stays on the main thread in its original order, so the threads change the running time only, not the sampler (the same seed gives the same results as \code{ncores = 1}). Default: \code{1}.
 #'
 #' @return A list containing:
 #' \item{imputed_data}{A three-dimensional array of imputed data with dimensions \code{(npost / skip, N, p + 1)}, where \code{N} is the number of observations and \code{p} is the number of covariates. The last column represents the outcome \code{Y}.}
@@ -154,6 +162,7 @@ apply_locf_nocb <- function(X, subject_id, is_binary) {
 #' for the residual DP (models \code{"BMTrees"} and \code{"BMTrees_R"}) the concentration \code{M}, the scale \code{lambda} and the number of occupied clusters \code{K_residual};
 #' for the random-effects DP (models \code{"BMTrees"} and \code{"BMTrees_RE"}) \code{M_re}, \code{B_lambda} and \code{K_re};
 #' and always the upper triangle of the random-effects covariance matrix, \code{Sigma_1_1}, \code{Sigma_1_2}, ...}
+#' \item{timing}{A named vector of seconds: \code{update_sec} in the model updates, \code{impute_sec} in the imputation step, of which \code{predict_sec} in the prediction batches, \code{density_sec} in the density loops and \code{proposal_sec} in the proposals, and \code{ncores}.}
 #'
 #' @details The function builds on the Bayesian Trees Mixed-Effects Model (BMTrees), which extends Mixed-Effects
 #' BART by using centralized Dirichlet Process Normal Mixture priors. This framework handles non-normal
@@ -184,7 +193,7 @@ apply_locf_nocb <- function(X, subject_id, is_binary) {
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
 #' @importFrom stats var
-sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outcome = FALSE, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), outcome_model = c("BMTrees", "BMLM"), nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, k = 2.0, ntrees = 200, reordering = TRUE, ordering = c("binary_asc", "continuous_asc", "binary_desc", "continuous_desc"), pi_DP = 0.9, ncores = 1, cdp_control = NULL) {
+sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outcome = FALSE, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), outcome_model = c("BMTrees", "BMLM"), nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, k = 2.0, ntrees = 200, reordering = TRUE, ordering = c("binary_asc", "continuous_asc", "binary_desc", "continuous_desc"), pi_DP = 0.9, ncores = 1, cdp_control = NULL, time_invariant = NULL) {
   model = match.arg(model)
   if(is.null(dim(X))){
     stop("More than one covariate is needed!")
@@ -198,32 +207,75 @@ sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outc
   trajectory = c(sapply(table(subject_id), function(i) 1:i))
   subject_id = as.factor(subject_id)
   p = dim(X)[2]
+  # time-invariant covariates (2026-11-01): one value per subject; given as a logical vector (one entry per column of X), as
+  # column positions (e.g. c(1, 2, 4)) or as column names (e.g. c("X_1", "age")), normalised to a logical vector here
+  if(is.null(time_invariant)){
+    time_invariant = rep(FALSE, p)
+  }else if(is.character(time_invariant)){
+    if(is.null(colnames(X))) stop("time_invariant gives column names but X has no column names")
+    unknown = setdiff(time_invariant, colnames(X))
+    if(length(unknown)) stop("time_invariant: unknown column(s) ", paste(unknown, collapse = ", "))
+    time_invariant = colnames(X) %in% time_invariant
+  }else if(is.numeric(time_invariant)){
+    if(anyNA(time_invariant) || length(time_invariant) > p || !all(time_invariant == round(time_invariant)) ||
+       !all(time_invariant >= 1 & time_invariant <= p) || anyDuplicated(time_invariant))
+      stop("time_invariant: column positions must be distinct integers between 1 and ", p)
+    time_invariant = seq_len(p) %in% as.integer(time_invariant)
+  }else{
+    time_invariant = as.logical(time_invariant)
+  }
+  if(length(time_invariant) != p || anyNA(time_invariant)) stop("time_invariant must be a logical vector with one entry per column of X, column positions or column names")
+  getcol = function(j) if(is.data.frame(X)) X[[j]] else X[, j]
+  for(j in which(time_invariant)){
+    v = getcol(j)
+    nu = tapply(v, subject_id, function(z) length(unique(z[!is.na(z)])))   # NA for an unused factor level
+    if(base::any(nu > 1, na.rm = TRUE)) stop("time-invariant covariate '", colnames(X)[j], "' has conflicting observed values within subject(s): ",
+                                       paste(utils::head(names(nu)[which(nu > 1)], 5), collapse = ", "))
+    v = stats::ave(v, subject_id, FUN = function(z) { o = z[!is.na(z)]; if(length(o)) rep(o[1], length(z)) else z })   # the observed value fills the subject's rows
+    if(is.data.frame(X)) X[[j]] = v else X[, j] = v
+  }
   if(!constant){
     #if(sum(mis_num == -Inf) == 0 | correct_prob > 0){
     X = cbind("intercept" = 1, X)
     type = c(0, type)
+    time_invariant = c(TRUE, time_invariant)
+  }else if(any(time_invariant)){   # a constant column of X plays the intercept's role: it is time-invariant and leads the order
+    time_invariant[apply(X, 2, function(x) stats::var(x, na.rm = TRUE)) == 0] = TRUE
   }
 
 
   mis_num = colSums(is.na(X))
+  n_ti_missing = sum(time_invariant & mis_num > 0)
   if(reordering == TRUE){
     ordering = match.arg(ordering)
     first_type = ifelse(ordering %in% c("binary_asc", "binary_desc"), 1, 0)
-    group = ifelse(mis_num == 0, 0, ifelse(type == first_type, 1, 2))   # fully observed covariates, then the first type, then the other
+    if(n_ti_missing == 0){
+      group = ifelse(mis_num == 0, 0, ifelse(type == first_type, 1, 2))   # fully observed covariates, then the first type, then the other
+    }else{
+      # time-invariant covariates first: fully observed (incl. the intercept), then with missing values (the first type, then the
+      # other); then the time-varying ones in the same three groups, the fully observed ones in their original order
+      group = ifelse(time_invariant, ifelse(mis_num == 0, 0, ifelse(type == first_type, 1, 2)), ifelse(mis_num == 0, 3, ifelse(type == first_type, 4, 5)))
+    }
     within = if(ordering %in% c("binary_desc", "continuous_desc")) -mis_num else mis_num
     mis_order = order(group, within)
     re_order = seq(ncol(is.na(X)))
     type = type[mis_order]
+    time_invariant = time_invariant[mis_order]
     X[,re_order] = X[,mis_order]
     colnames(X) = colnames(X)[mis_order]
     message("reordering (", ordering, "): new covariates order is ", paste(colnames(X), collapse = " "), "\n")
+  }else if(n_ti_missing > 0){   # the user's order must have the layout the C++ expects: time-invariant first, the fully observed ones before those with missing values
+    if(any(!time_invariant) && max(which(time_invariant)) > min(which(!time_invariant)))
+      stop("with reordering = FALSE every time-invariant covariate must precede every time-varying one")
+    if(max(which(time_invariant & mis_num == 0)) > min(which(time_invariant & mis_num > 0)))
+      stop("with reordering = FALSE every fully observed time-invariant covariate must precede the time-invariant ones with missing values")
   }
 
 
   R = is.na(X)
   R = cbind(R, "Y" = is.na(Y))
   message("Start to initialize imputed missing data by LOCF and NOCB. ")
-  X_locf_nocb <- apply_locf_nocb(cbind(X, Y), subject_id, c(type, 0))
+  X_locf_nocb <- apply_locf_nocb(cbind(X, Y), subject_id, c(type, as.numeric(binary_outcome)))   # a binary outcome is initialised by the mode, not the mean (fix of 2026-11-01)
   #return(X_locf_nocb)
   Y = X_locf_nocb[,dim(X_locf_nocb)[2]]
   X = X_locf_nocb[,1:(dim(X_locf_nocb)[2] - 1)]
@@ -237,28 +289,29 @@ sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outc
 
   if(model == "BMTrees_R"){
     message("BMTrees_R\n")
-    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = TRUE, CDP_re = FALSE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
+    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), time_invariant = time_invariant, outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = TRUE, CDP_re = FALSE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
   }
   else if(model == "BMTrees_RE"){
     message("BMTrees_RE\n")
-    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = FALSE, CDP_re = TRUE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
+    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), time_invariant = time_invariant, outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = FALSE, CDP_re = TRUE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
   }
   else if(model == "BMTrees"){
     message("BMTrees\n")
-    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = TRUE, CDP_re = TRUE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
+    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), time_invariant = time_invariant, outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = TRUE, CDP_re = TRUE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
   }
   else if(model == "mixedBART"){
     message("mixedBART\n")
-    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = FALSE, CDP_re = FALSE, seed = seed, ncores = ncores,  ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
+    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), time_invariant = time_invariant, outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = FALSE, CDP_re = FALSE, seed = seed, ncores = ncores,  ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
   }
   else{
     message("BMTrees\n")
-    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = TRUE, CDP_re = TRUE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
+    imputation_X_DP = sequential_imputation_cpp(as.matrix(X), as.numeric(Y), as.logical(type), as.matrix(Z), as.character(subject_id), as.matrix(R), time_invariant = time_invariant, outcome_BMTrees = outcome_BMTrees, binary_outcome = binary_outcome, nburn = nburn, npost = npost, skip = skip, verbose = verbose, CDP_residual = TRUE, CDP_re = TRUE, seed = seed, ncores = ncores, ntrees = ntrees, k = k, pi_CDP = pi_DP, correct_prob = 0, cdp_control = cdp_control)
   }
   #return(imputation_X_DP)
   posterior_sigma = imputation_X_DP$posterior_sigma
   posterior_beta = imputation_X_DP$posterior_beta
   posterior_cdp = imputation_X_DP$posterior_cdp
+  timing = imputation_X_DP$timing   # seconds in the model updates and in the imputation step (2026-11-01)
   #return(imputation_X_DP)
   imputation_Y = t(do.call(cbind, imputation_X_DP$imputation_Y_DP))
   if(reordering == TRUE){
@@ -291,9 +344,9 @@ sequential_imputation <- function(X, Y,  Z = NULL, subject_id, type, binary_outc
   message("\n")
   message("Finish imputation with ", length(imputation_X_DP), " imputed sets\n")
   if(outcome_BMTrees){
-    return(list(imputed_data = imputation_X, posterior_sigma = posterior_sigma, posterior_cdp = posterior_cdp))
+    return(list(imputed_data = imputation_X, posterior_sigma = posterior_sigma, posterior_cdp = posterior_cdp, timing = timing))
   }else{
-    return(list(imputed_data = imputation_X, posterior_sigma = posterior_sigma, posterior_beta = posterior_beta, posterior_cdp = posterior_cdp))
+    return(list(imputed_data = imputation_X, posterior_sigma = posterior_sigma, posterior_beta = posterior_beta, posterior_cdp = posterior_cdp, timing = timing))
   }
 
 }

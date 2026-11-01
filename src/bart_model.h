@@ -546,6 +546,15 @@ public:
     return predict_y + this->fmean;
   };
 
+  // Prediction from the trees in memory without the R API (2026-11-01, threaded imputation step): xt holds the n_test
+  // observations' predictor values contiguously (x + i*p, the transpose of the n_test x p test matrix), out receives
+  // f(x) + fmean, the same arithmetic as predict() with one draw held. predict_threadable() (main thread) says whether this
+  // path is valid (trees in memory, one draw).
+  bool predict_threadable(){ return this->tree_object.length() > 0 && this->nd_last == 1; }
+  void predict_into(const double* xt, size_t n_test, double* out){
+    bm.predict((size_t)p, n_test, const_cast<double*>(xt), out);
+    for(size_t i = 0; i < n_test; ++i) out[i] += this->fmean;
+  }
   SEXP get_tree_object(){ return tree_object; }
   double get_sigma(){ return this->sigma; }
   bool get_usequants(){ return this->usequants; }

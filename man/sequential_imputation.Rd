@@ -73,7 +73,7 @@ sequential_imputation(
 
 \item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
 
-\item{ncores}{Number of threads for the within-iteration BART updates (1 = serial, previous behavior). Default: \code{1}.}
+\item{ncores}{Number of threads. With \code{ncores > 1} the BART updates of the conditional models run in parallel, and so do the prediction batches and the Table 1 density loops of the imputation step. Every random draw stays on the main thread in its original order, so the threads change the running time only, not the sampler (the same seed gives the same results as \code{ncores = 1}). Default: \code{1}.}
 
 \item{cdp_control}{Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.}
 }
@@ -86,6 +86,7 @@ A list containing:
 for the residual DP (models \code{"BMTrees"} and \code{"BMTrees_R"}) the concentration \code{M}, the scale \code{lambda} and the number of occupied clusters \code{K_residual};
 for the random-effects DP (models \code{"BMTrees"} and \code{"BMTrees_RE"}) \code{M_re}, \code{B_lambda} and \code{K_re};
 and always the upper triangle of the random-effects covariance matrix, \code{Sigma_1_1}, \code{Sigma_1_2}, ...}
+\item{timing}{A named vector of seconds: \code{update_sec} in the model updates, \code{impute_sec} in the imputation step, of which \code{predict_sec} in the prediction batches, \code{density_sec} in the density loops and \code{proposal_sec} in the proposals, and \code{ncores}.}
 }
 \description{
 Implements sequential imputation for missing covariates and outcomes in longitudinal data.

@@ -66,7 +66,7 @@ class bmtrees : public bm{
 public:
   ~bmtrees() override { delete tree; }
 
-  bmtrees(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true, Rcpp::Nullable<Rcpp::List> cdp_control = R_NilValue) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train, cdp_control) {     // Constructor
+  bmtrees(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true, Rcpp::Nullable<Rcpp::List> cdp_control = R_NilValue, bool no_re = false) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train, cdp_control, no_re) {     // Constructor
     tree = nullptr;
     if(train){
       tree = new bart_model(this->X, this->Y - re - tau_samples, 100L, false, false, false,  ntrees, R_NilValue, k);
@@ -93,8 +93,26 @@ public:
     }
   }
 
-  void update_tree(){
+  // Binary model (2026-11-01, the order of pbart_model.h in ICE_FB): the probit latent y* is drawn at the START of every
+  // update from its full conditional given the current trees at the current X (predictors may have been imputed since the
+  // last sweep), the current random effects and residual atoms and the observed 0/1; the trees, the residual CDP and the
+  // random effects are then updated given this y*. Previously y* was carried over from the end of the previous update,
+  // i.e. it was conditional on the old predictors (Web Algorithm step order).
+  void redraw_latent(){
+    if(!binary) return;
+    NumericVector f_now = predict_fix(X);
+    for(int i = 0; i < N; ++i){
+      double m_i = f_now[i] + re[i] + tau_samples[i];
+      if(Y_original[i] == 0){
+        Y[i] = -rtnorm(-m_i, 0., sigma, tn_gen);
+      }else{
+        Y[i] = rtnorm(m_i, 0., sigma, tn_gen);
+      }
+    }
+  }
 
+  void update_tree(){
+    redraw_latent();
     NumericVector Y_ = Y - re - tau_samples;
     tree->set_data(X, Y_);
     // one sweep of the trees, given the model's sigma
@@ -134,6 +152,7 @@ public:
   // draws in update_core run off-thread on the rk stream), and update_rest()
   // is the remainder of update_all(). Serial callers keep using update_all().
   void update_tree_prep() override{
+    redraw_latent();   // main thread (R RNG), before the threaded sweep
     NumericVector Y_ = Y - re - tau_samples;
     tree->set_data(X, Y_);
   }
@@ -178,7 +197,9 @@ public:
       update_sigma();
     }
 
-    if(CDP_re){
+    if(no_re){
+      // subject-level model (time-invariant covariate): no random effects, re stays 0, nothing to update for B / Covariance
+    }else if(CDP_re){
       if(verbose)
         Rcout << "update DP random effects" << std::endl;
       // unified CDP update with b integrated out, then b | rest, then Sigma | b, atoms (bm.h); then move R if both blocks are on
@@ -196,24 +217,13 @@ public:
 
     if(verbose)
       Rcout << "update random effects" << std::endl;
-    re = cal_random_effects(z, subject_id, B, subject_to_B, Covariance, binary);
+    if(!no_re)
+      re = cal_random_effects(z, subject_id, B, subject_to_B, Covariance, binary);
 
-    if(binary){
-      // scalar rejection sampler (BART rtnorm) instead of per-row Rcpp
-      // rtruncnorm allocations; same truncated-normal distribution
-      for(int i = 0; i < N; ++i){
-        double m_i = tree_pre[i] + re[i] + tau_samples[i];
-        if(Y_original[i] == 0){
-          Y[i] = -rtnorm(-m_i, 0., sigma, tn_gen);
-        }else{
-          Y[i] = rtnorm(m_i, 0., sigma, tn_gen);
-        }
-      }
-      if(verbose)
-        Rcout << "update probit outcome" << std::endl;
-    }
-    row_id_to_re = create_row_id_to_re(row_id, re);
+    // (the probit latent is drawn at the start of the next update, redraw_latent(); it was drawn here before 2026-11-01)
+    set_row_re(row_id, re);
     new_subject_B.clear();
+    invalidate_density_cache();
   }
 
 
@@ -236,9 +246,12 @@ public:
   }
 
   NumericVector predict_fix(NumericMatrix X_test) override{
+    if(tree == nullptr) Rcpp::stop("predict_fix: this conditional model was not fitted (train = false)");
     NumericVector X_hat_test = colMeans(tree -> predict(X_test, false));
     return X_hat_test;
   };
+  bool predict_fix_threadable() override{ return tree != nullptr && tree->predict_threadable(); }
+  void predict_fix_into(const double* xt, size_t n_test, double* out) override{ tree->predict_into(xt, n_test, out); }
 
 
 

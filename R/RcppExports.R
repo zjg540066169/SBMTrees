@@ -57,8 +57,8 @@ BCART_mcmc <- function(X, Y, obs_ind, binary = FALSE, nburn = 0L, npost = 3L, ve
     .Call(`_SBMTrees_BCART_mcmc`, X, Y, obs_ind, binary, nburn, npost, verbose, CDP_residual, seed, ntrees, pi_CDP, k, cdp_control)
 }
 
-sequential_imputation_cpp <- function(X, Y, type, Z, subject_id, R, outcome_BMTrees = TRUE, binary_outcome = FALSE, nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-20, ncores = 0L, ntrees = 200L, k = 2.0, pi_CDP = 0.9, correct_prob = 0, cdp_control = NULL) {
-    .Call(`_SBMTrees_sequential_imputation_cpp`, X, Y, type, Z, subject_id, R, outcome_BMTrees, binary_outcome, nburn, npost, skip, verbose, CDP_residual, CDP_re, seed, tol, ncores, ntrees, k, pi_CDP, correct_prob, cdp_control)
+sequential_imputation_cpp <- function(X, Y, type, Z, subject_id, R, outcome_BMTrees = TRUE, binary_outcome = FALSE, nburn = 0L, npost = 3L, skip = 1L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-20, ncores = 0L, ntrees = 200L, k = 2.0, pi_CDP = 0.9, correct_prob = 0, cdp_control = NULL, time_invariant = NULL) {
+    .Call(`_SBMTrees_sequential_imputation_cpp`, X, Y, type, Z, subject_id, R, outcome_BMTrees, binary_outcome, nburn, npost, skip, verbose, CDP_residual, CDP_re, seed, tol, ncores, ntrees, k, pi_CDP, correct_prob, cdp_control, time_invariant)
 }
 
 BMTrees_mcmc <- function(X, Y, Z, subject_id, obs_ind, binary = FALSE, nburn = 0L, npost = 3L, verbose = TRUE, CDP_residual = FALSE, CDP_re = FALSE, seed = NULL, tol = 1e-40, ntrees = 200L, pi_CDP = 0.9, k = 2.0, cdp_control = NULL) {
