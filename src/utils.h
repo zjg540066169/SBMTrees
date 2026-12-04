@@ -36,6 +36,10 @@
 #include <numeric>
 #include <algorithm>
 #include <functional>
+#include <cmath>
+#include <limits>
+#include <vector>
+#include <R_ext/Applic.h>
 
 
 using namespace Rcpp;
@@ -147,4 +151,71 @@ double qinvgamma(double p, double shape, double scale) {
 
   // Transform to Inverse Gamma by taking the reciprocal
   return 1.0 / gamma_quantile;
+}
+
+// ---- helpers of the CDP sampler (DP_lambda.h) ----
+// stick-breaking weights w_h = V_h prod_{l < h} (1 - V_l)
+inline arma::vec cdp_weights(const arma::vec& V){
+  const int H = V.n_elem; arma::vec w = V;
+  if(H > 1) w.tail(H - 1) %= arma::cumprod(1.0 - V.head(H - 1));
+  return w;
+}
+
+// speed: the inner loops of the kernel build, on one tile column (restrict pointers so that the compiler vectorises
+// them; kept out of line (noinline; "inline" only for linkage): the kernel build is faster with them out of line)
+#if defined(__GNUC__) || defined(__clang__)
+#define CDP_NOINLINE __attribute__((noinline))
+#else
+#define CDP_NOINLINE
+#endif
+// q_r = (x_r - e)^2 / 2 and running row minima (same values and the same minimum as "if(q < m) m = q")
+static inline CDP_NOINLINE void cdp_kb_q1(const double* __restrict x, double e, double* __restrict col, double* __restrict mh, long n){
+  for(long r = 0; r < n; ++r){ const double d = x[r] - e; const double q = 0.5 * d * d; col[r] = q; mh[r] = std::min(mh[r], q); } }
+static inline CDP_NOINLINE void cdp_kb_qacc(const double* __restrict x, double e, double* __restrict col, long n){
+  for(long r = 0; r < n; ++r){ const double d = x[r] - e; col[r] += d * d; } }
+static inline CDP_NOINLINE void cdp_kb_qfin(double* __restrict col, double* __restrict mh, long n){
+  for(long r = 0; r < n; ++r){ const double q = col[r] * 0.5; col[r] = q; mh[r] = std::min(mh[r], q); } }
+// col_r = exp(m_r - q_r)
+static inline CDP_NOINLINE void cdp_kb_exp(double* __restrict col, const double* __restrict mh, long n){
+  for(long r = 0; r < n; ++r) col[r] = std::exp(mh[r] - col[r]); }
+
+// average of rho-bar(m, H) = m/(m+1) [1 - (m/(m+2))^(H-1)] over m = n^u, u ~ Uniform(L, U), by R's integrate() routine (QUADPACK dqags)
+// with integrate()'s default tolerances and subdivision limit
+inline void cdp_rho_fv(double* u, int k, void* ex){
+  const double n = static_cast<const double*>(ex)[0], H = static_cast<const double*>(ex)[1];
+  for(int i = 0; i < k; ++i){ const double m = std::pow(n, u[i]); u[i] = m / (m + 1.0) * (1.0 - std::pow(m / (m + 2.0), H - 1.0)); }
+}
+inline double cdp_rho_bar(double n, double H, double L, double U){
+  double ex[2] = {n, H}, a = L, b = U, res = 0.0, abserr = 0.0;
+  double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.25);   // integrate(): rel.tol = abs.tol = .Machine$double.eps^0.25
+  int limit = 100, lenw = 4 * limit, neval = 0, ier = 0, last = 0;       // integrate(): subdivisions = 100
+  std::vector<int> iwork(limit); std::vector<double> work(lenw);
+  Rdqags(cdp_rho_fv, ex, &a, &b, &tol, &tol, &res, &abserr, &neval, &ier, &limit, &lenw, &last, iwork.data(), work.data());
+  if(ier != 0) Rcpp::stop("cdp_rho_bar: numerical integration failed (QUADPACK code %d)", ier);
+  return res / (U - L);
+}
+
+// row -> row of B (subject index) through subject_to_B; -1 if the row's subject is not in the map
+inline std::vector<int> cdp_row_index(const Rcpp::CharacterVector& subject_id, const std::unordered_map<std::string, int>& subject_to_B){
+  const long N = subject_id.length(); std::vector<int> ix(N, -1);
+  for(long i = 0; i < N; ++i){ auto it = subject_to_B.find(std::string(subject_id[i])); if(it != subject_to_B.end()) ix[i] = it->second; }
+  return ix;
+}
+
+// Truncation level of a CDP block, floor(sqrt(n)) with n the number of units of the block (rows for a residual block, subjects
+// for a random-effects block): the argument of DP() and the width of the posterior storage of the block.
+inline long cdp_H(double n){
+  const long H = (long)std::sqrt(n);
+  if(H < 1) Rcpp::stop("CDP: the block has no units");
+  return H;
+}
+// index k in 0, ..., K - 1 drawn with probability proportional to exp(lw[k]), by the inverse cdf with one uniform; the log weights
+// are shifted by their maximum before exponentiation; prob (length K) is workspace
+inline int draw_from_log_weights(const double* lw, int K, double* prob){
+  double mx = -INFINITY;
+  for(int k = 0; k < K; ++k) mx = std::max(mx, lw[k]);
+  for(int k = 0; k < K; ++k) prob[k] = std::exp(lw[k] - mx);
+  std::partial_sum(prob, prob + K, prob);
+  const double u = R::unif_rand() * prob[K - 1];
+  return std::min<int>(K - 1, std::find_if(prob, prob + K, [u](double c){ return u <= c; }) - prob);
 }

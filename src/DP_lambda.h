@@ -38,7 +38,6 @@
 #include <limits>
 #include <algorithm>
 #include <numeric>
-#include <R_ext/Applic.h>
 #ifndef DP_SAMPLER_H_
 #define DP_SAMPLER_H_
 #include "DP_sampler.h"
@@ -85,12 +84,6 @@ using namespace Rcpp;
 
 struct cdp_ss { arma::vec nh; arma::mat S; arma::rowvec sx; arma::mat Sinv; double lambda = 0.0; double N = 0.0; int p = 0; };
 
-inline arma::vec cdp_weights(const arma::vec& V){
-  const int H = V.n_elem; arma::vec w = V;
-  if(H > 1) w.tail(H - 1) %= arma::cumprod(1.0 - V.head(H - 1));
-  return w;
-}
-
 // log p(X | B, w, lambda, Sigma) up to terms that do not depend on w:
 //   -(p/2) log|A(w)| + (1/2) tr(Sigma^{-1} (U'X)' A(w)^{-1} (U'X))
 inline double cdp_loglik(const arma::vec& w, const cdp_ss& ss, arma::mat* Rout = nullptr, arma::mat* Zout = nullptr){
@@ -106,38 +99,6 @@ inline double cdp_loglik(const arma::vec& w, const cdp_ss& ss, arma::mat* Rout =
   return -0.5 * ss.p * logdet + 0.5 * quad;
 }
 
-// speed: the inner loops of the kernel build, on one tile column (restrict pointers so that the compiler vectorises
-// them; kept out of line (noinline; "inline" only for linkage): the kernel build is faster with them out of line)
-#if defined(__GNUC__) || defined(__clang__)
-#define CDP_NOINLINE __attribute__((noinline))
-#else
-#define CDP_NOINLINE
-#endif
-// q_r = (x_r - e)^2 / 2 and running row minima (same values and the same minimum as "if(q < m) m = q")
-static inline CDP_NOINLINE void cdp_kb_q1(const double* __restrict x, double e, double* __restrict col, double* __restrict mh, long n){
-  for(long r = 0; r < n; ++r){ const double d = x[r] - e; const double q = 0.5 * d * d; col[r] = q; mh[r] = std::min(mh[r], q); } }
-static inline CDP_NOINLINE void cdp_kb_qacc(const double* __restrict x, double e, double* __restrict col, long n){
-  for(long r = 0; r < n; ++r){ const double d = x[r] - e; col[r] += d * d; } }
-static inline CDP_NOINLINE void cdp_kb_qfin(double* __restrict col, double* __restrict mh, long n){
-  for(long r = 0; r < n; ++r){ const double q = col[r] * 0.5; col[r] = q; mh[r] = std::min(mh[r], q); } }
-// col_r = exp(m_r - q_r)
-static inline CDP_NOINLINE void cdp_kb_exp(double* __restrict col, const double* __restrict mh, long n){
-  for(long r = 0; r < n; ++r) col[r] = std::exp(mh[r] - col[r]); }
-// average of rho-bar(m, H) = m/(m+1) [1 - (m/(m+2))^(H-1)] over m = n^u, u ~ Uniform(L, U), by R's integrate() routine (QUADPACK dqags)
-// with integrate()'s default tolerances and subdivision limit
-inline void cdp_rho_fv(double* u, int k, void* ex){
-  const double n = static_cast<const double*>(ex)[0], H = static_cast<const double*>(ex)[1];
-  for(int i = 0; i < k; ++i){ const double m = std::pow(n, u[i]); u[i] = m / (m + 1.0) * (1.0 - std::pow(m / (m + 2.0), H - 1.0)); }
-}
-inline double cdp_rho_bar(double n, double H, double L, double U){
-  double ex[2] = {n, H}, a = L, b = U, res = 0.0, abserr = 0.0;
-  double tol = std::pow(std::numeric_limits<double>::epsilon(), 0.25);   // integrate(): rel.tol = abs.tol = .Machine$double.eps^0.25
-  int limit = 100, lenw = 4 * limit, neval = 0, ier = 0, last = 0;       // integrate(): subdivisions = 100
-  std::vector<int> iwork(limit); std::vector<double> work(lenw);
-  Rdqags(cdp_rho_fv, ex, &a, &b, &tol, &tol, &res, &abserr, &neval, &ier, &limit, &lenw, &last, iwork.data(), work.data());
-  if(ier != 0) Rcpp::stop("cdp_rho_bar: numerical integration failed (QUADPACK code %d)", ier);
-  return res / (U - L);
-}
 
 // Same value as cdp_loglik(w, ss) (up to rounding), in O(H p^2) instead of O(H^3): A is diagonal plus rank 2,
 //   A = D + W C W',  D = diag(n_h + 1/lambda),  W = [n, w] (H x 2),  C = [[0, -1], [-1, N]]   (U'U = diag(n) - n w' - w n' + N w w'),
@@ -217,14 +178,9 @@ inline void cdp_kern_alloc(const arma::mat& Et, const arma::mat& Xm, const arma:
     for(long r = 0; r < nb; ++r){
       const long i = i0 + r; double sm = pre(r, H - 1);
       if(!std::isnormal(sm)){                           // rare (sum zero, subnormal or not finite): direct softmax for this row
-        double mx = -INFINITY;
         for(int h = 0; h < H; ++h){ dif = Xm.row(i) - eta.row(h);
-          lt[h] = (w(h) > 0.0) ? std::log(w(h)) - 0.5 * arma::as_scalar(dif * Sinv * dif.t()) : -INFINITY; mx = std::max(mx, lt[h]); }
-        for(int h = 0; h < H; ++h) prob[h] = std::exp(lt[h] - mx);
-        std::partial_sum(prob.begin(), prob.end(), prob.begin());
-        const double u = R::unif_rand() * prob.back();
-        const int sel = std::min<int>(H - 1, std::find_if(prob.begin(), prob.end(), [u](double c){ return u <= c; }) - prob.begin());
-        cl[i] = sel; continue;
+          lt[h] = (w(h) > 0.0) ? std::log(w(h)) - 0.5 * arma::as_scalar(dif * Sinv * dif.t()) : -INFINITY; }
+        cl[i] = draw_from_log_weights(lt.data(), H, prob.data()); continue;
       }
       const double u = R::unif_rand() * sm;
       const int sel = *std::partition_point(hix.begin(), hix.end() - 1, [&](int h){ return !(u <= pre(r, h)); });
@@ -288,22 +244,16 @@ struct cdp_hunits : public cdp_units {
     for(int j = 0; j < H; ++j) logpi[j] = std::log(w(j));
     arma::rowvec dif(p);
     for(long i = 0; i < N; ++i){
-      double mx = -INFINITY;
       if(p == 1){
         const double x = X(i, 0); const double hs = 0.5 * Si(0, 0);
-        for(int j = 0; j < H; ++j){ const double dd = x - eta(j, 0); logd[j] = logpi[j] - dd * dd * hs; mx = std::max(mx, logd[j]); }
+        for(int j = 0; j < H; ++j){ const double dd = x - eta(j, 0); logd[j] = logpi[j] - dd * dd * hs; }
       }else{
         for(int j = 0; j < H; ++j){
           dif = X.row(i) - eta.row(j);
           logd[j] = logpi[j] - 0.5 * arma::as_scalar(dif * Si * dif.t());
-          mx = std::max(mx, logd[j]);
         }
       }
-      for(int j = 0; j < H; ++j) prob[j] = std::exp(logd[j] - mx);
-      std::partial_sum(prob.begin(), prob.end(), prob.begin());
-      const double u = R::unif_rand() * prob.back();
-      const int sel = std::min<int>(H - 1, std::find_if(prob.begin(), prob.end(), [u](double c){ return u <= c; }) - prob.begin());
-      clp[i] = sel;
+      clp[i] = draw_from_log_weights(logd.data(), H, prob.data());
     }
   }
 };
@@ -320,12 +270,7 @@ inline void cdp_glogits(const arma::mat& eta, const arma::vec& w, const cdp_gsta
 // C_i drawn from P(C_i = h) prop. to exp L(h, i), units in order, one uniform each (inverse cdf, as the allocation draw of the homogeneous units)
 inline void cdp_galloc(const arma::mat& L, int* cl){
   const int H = L.n_rows; const long N = L.n_cols; std::vector<double> prob(H);
-  for(long i = 0; i < N; ++i){ const double* o = L.colptr(i); const double mx = L.col(i).max();
-    for(int h = 0; h < H; ++h) prob[h] = std::exp(o[h] - mx);
-    std::partial_sum(prob.begin(), prob.end(), prob.begin());
-    const double u = R::unif_rand() * prob.back();
-    const int sel = std::min<int>(H - 1, std::find_if(prob.begin(), prob.end(), [u](double c){ return u <= c; }) - prob.begin());
-    cl[i] = sel; }
+  for(long i = 0; i < N; ++i) cl[i] = draw_from_log_weights(L.colptr(i), H, prob.data());
 }
 // precision Q (H p x H p) and linear term l (H p) of the atoms given the allocations (atom block h at rows h p .. h p + p - 1)
 inline void cdp_gQl(const arma::vec& w, const cdp_css& ss, arma::mat& Q, arma::vec& l){
@@ -560,12 +505,6 @@ inline Rcpp::List update_DP_normal(Rcpp::NumericMatrix X, Rcpp::List tau, double
 }
 
 // ---- random-effects block ----
-// row -> row of B (subject index) through subject_to_B; -1 if the row's subject is not in the map
-inline std::vector<int> cdp_row_index(const Rcpp::CharacterVector& subject_id, const std::unordered_map<std::string, int>& subject_to_B){
-  const long N = subject_id.length(); std::vector<int> ix(N, -1);
-  for(long i = 0; i < N; ++i){ auto it = subject_to_B.find(std::string(subject_id[i])); if(it != subject_to_B.end()) ix[i] = it->second; }
-  return ix;
-}
 // The CDP sweep for the random-effects distribution with b integrated out: r = partial residuals y - f - eta of the
 // rows, Z (rows x d), row_sub = row -> subject, nsub subjects (the units), sigma = the residual scale; B_tau = the CDP state of the
 // random-effects distribution (B_tau["Sigma"] = the current Sigma). The caller then draws b | rest (update_B) and Sigma | b, atoms
@@ -615,12 +554,9 @@ inline void cdp_joint_alloc_sweep(Rcpp::List B_tau, arma::mat& Bm, const double*
     for(int j = 0; j < d; ++j){ b(j) = y(sel, j) + e(j); Bm(s, j) = b(j); }
     for(long i : rows){
       const double zb = std::inner_product(Z.row(i).begin(), Z.row(i).end(), b.begin(), 0.0);
-      const double x = y0[i] - zb; double m2 = -INFINITY;
-      for(int k = 0; k < K; ++k){ const double dd = x - X.eta(k); buf[k] = X.lpi(k) - c * dd * dd; m2 = std::max(m2, buf[k]); }
-      for(int k = 0; k < K; ++k) p[k] = std::exp(buf[k] - m2);
-      std::partial_sum(p.begin(), p.end(), p.begin());
-      const double u2 = R::unif_rand() * p.back();
-      const int kk = std::min<int>(K - 1, std::find_if(p.begin(), p.end(), [u2](double c){ return u2 <= c; }) - p.begin());
+      const double x = y0[i] - zb;
+      for(int k = 0; k < K; ++k){ const double dd = x - X.eta(k); buf[k] = X.lpi(k) - c * dd * dd; }
+      const int kk = draw_from_log_weights(buf.data(), K, p.data());
       kcl[i] = kk; eta_row[i] = X.eta(kk);
     }
   }
@@ -629,13 +565,6 @@ inline void cdp_joint_alloc_sweep(Rcpp::List B_tau, arma::mat& Bm, const double*
   B_tau["cluster"] = cl; B_tau["samples"] = M2;
 }
 
-// Truncation level of a CDP block, floor(sqrt(n)) with n the number of units of the block (rows for a residual block, subjects
-// for a random-effects block): the argument of DP() and the width of the posterior storage of the block.
-inline long cdp_H(double n){
-  const long H = (long)std::sqrt(n);
-  if(H < 1) Rcpp::stop("CDP: the block has no units");
-  return H;
-}
 
 List DP(List parameters, double M, long N_truncated, long N_sample){
 
