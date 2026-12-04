@@ -1,10 +1,10 @@
 #' @title Simulate Continuous Longitudinal Data for Prediction
 #'
-#' @description Generates synthetic longitudinal data with continuous outcomes, specifically designed for
+#' @description Generates synthetic longitudinal data with continuous outcomes for
 #' evaluating prediction models. The function creates a population of subjects with correlated covariates
-#' and outcomes, then splits them into training and testing sets. It offers flexible options for
-#' simulating non-normal random effects (e.g., skewed, mixtures, t-distributions) and residuals,
-#' as well as nonlinear relationships.
+#' and outcomes, then splits the observations into training and testing sets. Options are available for
+#' simulating non-normal random effects (e.g., skewed, mixtures, t-distributions) and residuals, as
+#' well as nonlinear relationships.
 #'
 #' @param train_prop A numeric value between 0 and 1 indicating the proportion of the population to be used
 #' for the training set. Default: \code{0.7}.
@@ -17,9 +17,9 @@
 #' @param residual A character string specifying the distribution of the residual errors added to the training outcome.
 #' Options are:
 #' \itemize{
-#'   \item \code{"normal"}: Standard normal distribution.
+#'   \item \code{"normal"}: Normal distribution with mean 0 and standard deviation 5.
 #'   \item \code{"normal_mixture"}: Mixture of two normal distributions.
-#'   \item \code{"skewed_normal"}: Skew-normal distribution.
+#'   \item \code{"skewed_normal"}: Extended skew-normal distribution.
 #'   \item \code{"t3"}: Student's t-distribution with 3 degrees of freedom.
 #'   \item \code{"t2"}: Student's t-distribution with 2 degrees of freedom.
 #'   \item \code{"normal_mixture_hetero"}: Mixture of two normal distributions with different variances,
@@ -48,20 +48,20 @@
 #'   \item{X_pop}{A matrix of covariates for the entire population.}
 #'   \item{y_pop}{A vector of "true" outcomes for the entire population (Signal + Random Effects).}
 #'   \item{I}{A logical vector indicating which observations belong to the training set.}
-#'   \item{X_src}{Duplicate of \code{X_train}, provided for convenience.}
-#'   \item{Y_src}{Duplicate of \code{Y_train}, provided for convenience.}
+#'   \item{X_src}{Duplicate of \code{X_train}.}
+#'   \item{Y_src}{\code{Y_train} without the residual error.}
 #' }
 #'
 #' @details
-#' The function first simulates correlated covariates \code{X} using a multivariate normal distribution,
+#' The function first simulates covariates \code{X} using a multivariate normal distribution,
 #' adding subject-specific random variations. The outcome \code{Y} is then constructed based on \code{X}
 #' (either linearly or nonlinearly) and combined with random effects \code{Z * Bi} drawn from the
 #' specified \code{randeff} distribution.
 #'
-#' The data is split into training and testing sets based on \code{train_prop}. Crucially, residual noise
-#' (specified by \code{residual}) is added **only** to \code{Y_train}. The \code{Y_test} values represent
-#' the conditional mean (Fixed + Random Effects) and serve as the ground truth for prediction tasks
-#' aiming to recover the de-noised signal.
+#' The data is split into training and testing sets based on \code{train_prop}. Residual noise
+#' (specified by \code{residual}) is added **only** to \code{Y_train}. The \code{Y_test} values equal
+#' the conditional mean (Fixed + Random Effects) without residual noise and serve as the ground truth
+#' for evaluating prediction accuracy.
 #'
 #' @examples
 #' sim_data <- simulation_prediction_conti(
@@ -83,15 +83,13 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
 
   if(!is.null(seed))
     set.seed(seed)
-  n_obs_per_sub = sapply(1:n_subject, function(x) n_obs_per_sub)
-  subject_id = c(unlist(sapply(1:n_subject, function(x) rep(x, n_obs_per_sub[x]))))
+  n_obs_per_sub = rep_len(n_obs_per_sub, n_subject)
+  subject_id = rep(seq_len(n_subject), times = n_obs_per_sub)
   n_obs = length(subject_id)
-  Z = c(unlist(sapply(1:n_subject, function(x) 1:n_obs_per_sub[x])))
-  trajectory = cbind(Z)
+  Z = sequence(n_obs_per_sub)
   Z = cbind(Z)
   Z = apply(Z, 2, scale)
   Z = cbind(1, Z)
-  Z_O = cbind(Z)
   n = dim(Z)[1]
 
 
@@ -102,15 +100,14 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
     re = sapply(1:length(subject_id), function(x){
       Z[x,] %*% Bi[subject_id[x],]
     })
-    #re
     X_v + re
   })
 
   if(nonlinear){
-    Y = 1.5 * X[,3] - 1 * X[,4] +        # Interaction1 (scaled down)
-      -0.7 * (X[,7] + 0.5)^2 +        # Interaction2 (scaled down)
+    Y = 1.5 * X[,3] - 1 * X[,4] +        # linear terms
+      -0.7 * (X[,7] + 0.5)^2 +        # quadratic term
       X[,1] * X[,6] +
-      3 * log(3 * (X[,5])^2 + 0.5) +        # Simple addition interaction (scaled down)
+      3 * log(3 * (X[,5])^2 + 0.5) +        # log-quadratic term
       0.5 * X[,2]^2
   }else{
     Y = X[,1] - X[,2] + 3 * X[,3] - 2 * X[,4] + 0.5 * X[,5] - X[,6] + 0.5 * X[,7]
@@ -123,6 +120,7 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
   xi <- c(0, 0)  # Location vector
 
 
+  randeff = match.arg(randeff)
   Bi = dplyr::case_when(
     randeff == "MVN" ~ MASS::mvrnorm(n = n_subject, mu = c(0,0), Sigma = Omega),
     randeff == "MVN_mixture" ~ dplyr::if_else(rbinom(n_subject, 1, 0.5) == 1, MASS::mvrnorm(n = n_subject, mu = c(2,2), Sigma = Omega), MASS::mvrnorm(n = n_subject, mu = c(-2,-2), Sigma = Omega)),
@@ -141,6 +139,7 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
   Y_train = Y[I == TRUE]
   subject_id_train = subject_id[I == TRUE]
 
+  residual = match.arg(residual)
   res = dplyr::case_when(
     residual == "normal" ~ rnorm(n = sum(I), 0, sd = 5),
     residual == "normal_mixture" ~ dplyr::if_else(rbinom(sum(I), 1, 0.5) == 1, rnorm(n = sum(I), 5, sd = 2), rnorm(n = sum(I), -5, sd = 2)),
@@ -156,7 +155,7 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
 
 #' @title Simulate Binary Longitudinal Data for Prediction
 #'
-#' @description Generates synthetic longitudinal data with binary outcomes, designed for evaluating
+#' @description Generates synthetic longitudinal data with binary outcomes for evaluating
 #' classification and prediction models. The function creates a latent continuous variable based on
 #' covariates and random effects, then converts it into binary outcomes using various link functions
 #' (corresponding to the \code{residual} argument).
@@ -169,7 +168,7 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
 #' @param nonlinear A logical value. If \code{TRUE}, the latent variable is generated using a complex
 #' nonlinear function of the covariates. If \code{FALSE}, it is a linear combination. Default: \code{FALSE}.
 #' @param residual A character string specifying the link function (CDF) used to generate probabilities from the latent variable.
-#' This effectively acts as the error distribution assumption in a Generalized Linear Mixed Model (GLMM) context:
+#' This corresponds to the error distribution in a Generalized Linear Mixed Model (GLMM) context:
 #' \itemize{
 #'   \item \code{"normal"}: Uses the standard normal CDF (Probit link).
 #'   \item \code{"logistic"}: Uses the logistic CDF (Logit link).
@@ -199,7 +198,7 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
 #'   \item{X_pop}{A matrix of covariates for the entire population.}
 #'   \item{y_pop}{A vector of true probabilities for the entire population.}
 #'   \item{I}{A logical vector indicating which observations belong to the training set.}
-#'   \item{X_src}{Duplicate of \code{X_train}, provided for convenience.}
+#'   \item{X_src}{Duplicate of \code{X_train}.}
 #'   \item{Y_src}{Vector of true probabilities for the training set (unlike \code{Y_train} which is binary).}
 #' }
 #'
@@ -210,7 +209,7 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
 #'
 #' For the training set, the observed outcome \code{Y_train} is sampled from a Bernoulli distribution
 #' with probability \eqn{p}. For the testing set, the function returns the probability \eqn{p} itself (\code{Y_test}),
-#' allowing for precise evaluation of the model's ability to estimate propensity scores or risk.
+#' so that prediction error can be evaluated against the true probability.
 #'
 #' @examples
 #' # Simulate data with logistic link (Logit) and mixture of normal random effects
@@ -226,22 +225,19 @@ simulation_prediction_conti = function(train_prop = 0.7, n_subject = 1000, n_obs
 #' @importFrom MASS mvrnorm
 #' @importFrom sn rmsn rmst
 #' @importFrom dplyr if_else case_when
-#' @importFrom arm invlogit
 #' @importFrom stats pnorm pt rbinom rnorm
 simulation_prediction_binary = function(train_prop = 0.7, n_subject = 1000, n_obs_per_sub = 5, seed = NULL, nonlinear = FALSE, residual = c("normal", "logistic", "t3", "t2"), randeff = c("MVN", "MVN_mixture", "skewed_MVN", "MVT3", "MVT2")){
 
 
   if(!is.null(seed))
     set.seed(seed)
-  n_obs_per_sub = sapply(1:n_subject, function(x) n_obs_per_sub)
-  subject_id = c(unlist(sapply(1:n_subject, function(x) rep(x, n_obs_per_sub[x]))))
+  n_obs_per_sub = rep_len(n_obs_per_sub, n_subject)
+  subject_id = rep(seq_len(n_subject), times = n_obs_per_sub)
   n_obs = length(subject_id)
-  Z = c(unlist(sapply(1:n_subject, function(x) 1:n_obs_per_sub[x])))
-  trajectory = cbind(Z)
+  Z = sequence(n_obs_per_sub)
   Z = cbind(Z)
   Z = apply(Z, 2, scale)
   Z = cbind(1, Z)
-  Z_O = cbind(Z)
   n = dim(Z)[1]
 
 
@@ -252,15 +248,14 @@ simulation_prediction_binary = function(train_prop = 0.7, n_subject = 1000, n_ob
     re = sapply(1:length(subject_id), function(x){
       Z[x,] %*% Bi[subject_id[x],]
     })
-    #re
     X_v + re
   })
 
   if(nonlinear){
-    Y = 1.5 * X[,3] - 1 * X[,4] +        # Interaction1 (scaled down)
-      -0.7 * (X[,7] + 0.5)^2 +        # Interaction2 (scaled down)
+    Y = 1.5 * X[,3] - 1 * X[,4] +        # linear terms
+      -0.7 * (X[,7] + 0.5)^2 +        # quadratic term
       X[,1] * X[,6] +
-      3 * log(3 * (X[,5])^2 + 0.5) +        # Simple addition interaction (scaled down)
+      3 * log(3 * (X[,5])^2 + 0.5) +        # log-quadratic term
       0.5 * X[,2]^2
   }else{
     Y = X[,1] - X[,2] + 3 * X[,3] - 2 * X[,4] + 0.5 * X[,5] - X[,6] + 0.5 * X[,7]
@@ -273,6 +268,7 @@ simulation_prediction_binary = function(train_prop = 0.7, n_subject = 1000, n_ob
   xi <- c(0, 0)  # Location vector
 
 
+  randeff = match.arg(randeff)
   Bi = dplyr::case_when(
     randeff == "MVN" ~ MASS::mvrnorm(n = n_subject, mu = c(0,0), Sigma = Omega),
     randeff == "MVN_mixture" ~ dplyr::if_else(rbinom(n_subject, 1, 0.5) == 1, MASS::mvrnorm(n = n_subject, mu = c(2,2), Sigma = Omega), MASS::mvrnorm(n = n_subject, mu = c(-2,-2), Sigma = Omega)),
@@ -292,16 +288,17 @@ simulation_prediction_binary = function(train_prop = 0.7, n_subject = 1000, n_ob
   Y_train = Y[I == TRUE]
   subject_id_train = subject_id[I == TRUE]
 
+  residual = match.arg(residual)
   if(residual == "normal"){
     Y_train = rbinom(length(Y_train), 1, pnorm(Y_train, sd = 1))
     y_pop =  pnorm(Y, sd = 5)
     Y_test = pnorm(Y[!I], sd = 5)
     Y_src = pnorm(Y[I], sd = 5)
   }else if(residual == "logistic"){
-    Y_train = rbinom(length(Y_train), 1, arm::invlogit(Y_train))
-    y_pop =  arm::invlogit(Y)
-    Y_test = arm::invlogit(Y[!I])
-    Y_src = arm::invlogit(Y[I])
+    Y_train = rbinom(length(Y_train), 1, stats::plogis(Y_train))
+    y_pop =  stats::plogis(Y)
+    Y_test = stats::plogis(Y[!I])
+    Y_src = stats::plogis(Y[I])
   }else if(residual == "t3"){
     Y_train = rbinom(length(Y_train), 1, pt(Y_train, df = 3))
     y_pop =  pt(Y, df = 3)

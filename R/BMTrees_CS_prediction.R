@@ -5,7 +5,7 @@
 #' \eqn{y_i = BART(x_i) + \eta_i + \epsilon_i}. There are no random effects and no
 #' imputation; use \code{\link{BMTrees_prediction}} for longitudinal data. With
 #' \code{model = "BART"} the DP component is dropped and the function reduces to plain BART,
-#' which serves as a benchmark.
+#' usable as a benchmark.
 #'
 #' @param X_train A matrix of covariates in the training set.
 #' @param Y_train A numeric or logical vector of outcomes in the training set.
@@ -20,7 +20,6 @@
 #' @param seed An optional integer for setting the random seed. Default: \code{NULL}.
 #' @param ntrees An integer specifying the number of trees in BART. Default: \code{200}.
 #' @param pi_DP A value between 0 and 1 for the empirical prior in the DP prior. Default: \code{0.9}.
-#' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
 #' @param k A numeric value for the BART shrinkage parameter. Default: \code{2.0}.
 #'
 #' @return A list containing posterior samples and predictions:
@@ -46,13 +45,13 @@
 #'   nburn = 0L, npost = 2L, verbose = FALSE, seed = 1)
 #' @rdname BMTrees_CS_prediction
 #' @note
-#' This function utilizes modified C++ code originally derived from the
+#' This function uses modified C++ code originally derived from the
 #' BART3 package (Bayesian Additive Regression Trees), developed by Rodney
 #' Sparapani, licensed under GPL-2. Modifications by Jungang Zou.
 #' @export
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
-BMTrees_CS_prediction = function(X_train, Y_train, X_test, model = c("BMTrees_R", "BART"), binary = FALSE, nburn = 3000L, npost = 4000L, verbose = TRUE, seed = NULL, ntrees = 200, pi_DP = 0.9, k = 2.0, cdp_control = NULL){
+BMTrees_CS_prediction = function(X_train, Y_train, X_test, model = c("BMTrees_R", "BART"), binary = FALSE, nburn = 3000L, npost = 4000L, verbose = TRUE, seed = NULL, ntrees = 200, pi_DP = 0.9, k = 2.0){
   model = match.arg(model)
   if(!is.null(seed))
     set.seed(seed)
@@ -64,8 +63,8 @@ BMTrees_CS_prediction = function(X_train, Y_train, X_test, model = c("BMTrees_R"
   obs_ind = c(rep(TRUE, n_train), rep(FALSE, n_test))
 
   fit = BCART_mcmc(as.matrix(X), as.numeric(Y), obs_ind, binary, nburn, npost, verbose,
-                   CDP_residual = (model == "BMTrees_R"), seed = seed, ntrees = ntrees,
-                   pi_CDP = pi_DP, k = k, cdp_control = cdp_control)
+                   CDP_residual = (model == "BMTrees_R"), ntrees = ntrees,
+                   pi_CDP = pi_DP, k = k)
 
   return(list(
     post_tree_train = fit$post_x_hat,

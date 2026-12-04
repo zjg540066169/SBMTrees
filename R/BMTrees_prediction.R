@@ -1,8 +1,8 @@
 #' @title Bayesian Trees Mixed-Effects Models for Predicting Longitudinal Outcomes
 #'
 #' @description Provides predictions for outcomes in longitudinal data using Bayesian Trees
-#' Mixed-Effects Models (BMTrees) and its semiparametric variants. The function predicts values for test
-#' data while accounting for random effects, complex relationships, and potential model misspecification.
+#' Mixed-Effects Models (BMTrees) and its semiparametric variants.
+#' The function predicts values for test data from a model with random effects, a BART mean function and, depending on the model, centralized Dirichlet Process priors on the residuals, the random effects or both.
 #'
 #' @param X_train A matrix of covariates in the training set.
 #' @param Y_train A numeric or logical vector of outcomes in the training set.
@@ -15,17 +15,14 @@
 #' \code{"BMTrees_R"}, \code{"BMTrees_RE"}, and \code{"mixedBART"}. Default: \code{"BMTrees"}.
 #' @param binary Logical. Indicates whether the outcome is binary (\code{TRUE}) or continuous (\code{FALSE}).
 #' Default: \code{FALSE}.
-#' @param nburn An integer specifying the number of burn-in iterations for Gibbs sampler.
+#' @param nburn An integer specifying the number of burn-in iterations for the Gibbs sampler.
 #' Default: \code{3000L}.
 #' @param npost An integer specifying the number of posterior samples to collect. Default: \code{4000L}.
-#' @param skip An integer indicating the thinning interval for MCMC samples. Default: \code{1L}.
-#' @param verbose Logical. If \code{TRUE}, displays MCMC progress. If \code{FALSE}, shows a progress bar.
+#' @param verbose Logical. If \code{TRUE}, prints MCMC iteration details. If \code{FALSE}, displays a progress bar.
 #' Default: \code{TRUE}.
-#' @param seed An optional integer for setting the random seed to ensure reproducibility. Default: \code{NULL}.
-#' @param tol A numeric tolerance value to prevent numerical overflow and underflow in the model. Default: \code{1e-20}.
+#' @param seed An optional integer for setting the random seed for reproducibility. Default: \code{NULL}.
 #' @param ntrees An integer specifying the number of trees in BART. Default: \code{200}.
 #' @param pi_DP A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.
-#' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
 #' @param k A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values. Default: \code{2.0}.
 #'
 #' @return A list containing posterior samples and predictions:
@@ -36,7 +33,7 @@
 #'    \item{post_lambda_F}{Posterior samples of lambda parameter in DP normal mixture on random-effects.}
 #'    \item{post_B}{Posterior samples of the coefficients in random effects.}
 #'    \item{post_random_effect_train}{Posterior samples of random effects for training data.}
-#'    \item{post_sigma}{Posterior samples of error deviation.}
+#'    \item{post_sigma}{Posterior samples of the error standard deviation.}
 #'    \item{post_expectation_y_train}{Posterior expectations of training data outcomes, equal to fixed-effects + random effects.}
 #'    \item{post_expectation_y_test}{Posterior expectations of testing data outcomes, equal to fixed-effects + random effects.}
 #'    \item{post_predictive_y_train}{Posterior predictive distributions for training outcomes, equal to fixed-effects + random effects + predictive residual.}
@@ -64,11 +61,11 @@
 #'   subject_id_test = data$subject_id_test,
 #'   model = "BMTrees",
 #'   binary = FALSE,
-#'   nburn = 0L, npost = 1L, skip = 1L, verbose = FALSE, seed = 1234
+#'   nburn = 0L, npost = 1L, verbose = FALSE, seed = 1234
 #' )
 #' @rdname BMTrees_prediction
 #' @note
-#' This function utilizes modified C++ code originally derived from the
+#' This function uses modified C++ code originally derived from the
 #' BART3 package (Bayesian Additive Regression Trees). The original package
 #' was developed by Rodney Sparapani and is licensed
 #' under GPL-2. Modifications were made by Jungang Zou, 2024.
@@ -78,7 +75,7 @@
 #' @export
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
-BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, ntrees = 200, pi_DP = 0.9, k = 2.0, cdp_control = NULL){
+BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, verbose = TRUE, seed = NULL, ntrees = 200, pi_DP = 0.9, k = 2.0){
   if(!is.null(seed))
     set.seed(seed)
   n_train = dim(X_train)[1]
@@ -91,7 +88,7 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
   train_centers <- attr(Z_train, "scaled:center")
   train_scales  <- attr(Z_train, "scaled:scale")
 
-  # 2. apply the same transformation to Z_test
+  # the same centring and scaling for Z_test
   Z_test <- scale(
     Z_test,
     center = train_centers,
@@ -106,23 +103,23 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
   Z = rbind(Z_train, Z_test)
   subject_id = c(subject_id_train, subject_id_test)
   obs_ind = c(rep(TRUE, n_train), rep(FALSE, n_test))
+  model = match.arg(model)
   if(model == "BMTrees")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, ntrees, pi_DP, k = k)
   else if(model == "BMTrees_R")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE, ntrees, pi_DP, k = k)
   else if(model == "BMTrees_RE")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE, ntrees, pi_DP, k = k)
   else if(model == "mixedBART")
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, ntrees, pi_DP, k = k)
   else
-    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, ntrees, pi_DP, k = k, cdp_control = cdp_control)
-  #return(model)
+    model = BMTrees_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, ntrees, pi_DP, k = k)
   # name the random-effect columns: subjects in order of first appearance in the training data (the row order of B in C++),
   # coefficient index varying slowest (column-major layout of the n_subject x d matrix B)
   subj <- unique(as.character(subject_id_train)); d_z <- ncol(Z)
   cn <- paste0(rep(subj, times = d_z), "_coef", rep(seq_len(d_z), each = length(subj)))
   for (nm in c("post_B", "post_B_tau_samples")) if (!is.null(model[[nm]]) && ncol(model[[nm]]) == length(cn)) colnames(model[[nm]]) <- cn
-  return(list(post_tree_train = model$post_x_hat, post_Sigma = model$post_Sigma, post_lambda_F = model$post_lambda, post_lambda_G = model$post_B_lambda, post_B = model$post_B, post_random_effect_train = model$post_random_effect, post_sigma = model$post_sigma, post_expectation_y_train = model$post_y_expectation, post_expectation_y_test = model$post_y_expectation_test, post_predictive_y_train = model$post_y_sample, post_predictive_y_test = model$post_y_sample_test, post_eta = model$post_tau_samples, post_mu = model$post_B_tau_samples))
+  return(list(post_tree_train = model$post_x_hat, post_Sigma = model$post_Sigma, post_lambda_F = model$post_B_lambda, post_lambda_G = model$post_lambda, post_B = model$post_B, post_random_effect_train = model$post_random_effect, post_sigma = model$post_sigma, post_expectation_y_train = model$post_y_expectation, post_expectation_y_test = model$post_y_expectation_test, post_predictive_y_train = model$post_y_sample, post_predictive_y_test = model$post_y_sample_test, post_eta = model$post_tau_samples, post_mu = model$post_B_tau_samples))
 }
 
 
@@ -130,8 +127,8 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
 #'
 #' @description Provides predictions for outcomes in longitudinal data using Bayesian Mixed
 #' Linear Models (BMLMM). Unlike the tree-based variant, this function assumes a linear relationship
-#' for fixed effects while maintaining the flexible centralized Dirichlet Process (DP) framework for
-#' random effects and residuals. It predicts values for test data while accounting for complex error structures.
+#' for fixed effects, with centralized Dirichlet Process (DP) priors for
+#' random effects and residuals. It predicts values for test data under the residual and random-effects priors selected by the model.
 #'
 #' @param X_train A matrix of covariates in the training set.
 #' @param Y_train A numeric or logical vector of outcomes in the training set.
@@ -153,12 +150,9 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
 #' @param nburn An integer specifying the number of burn-in iterations for the Gibbs sampler.
 #' Default: \code{3000L}.
 #' @param npost An integer specifying the number of posterior samples to collect. Default: \code{4000L}.
-#' @param skip An integer indicating the thinning interval for MCMC samples. Default: \code{1L}.
-#' @param verbose Logical. If \code{TRUE}, displays MCMC progress. If \code{FALSE}, shows a progress bar.
+#' @param verbose Logical. If \code{TRUE}, prints MCMC iteration details. If \code{FALSE}, displays a progress bar.
 #' Default: \code{TRUE}.
-#' @param seed An optional integer for setting the random seed to ensure reproducibility. Default: \code{NULL}.
-#' @param tol A numeric tolerance value to prevent numerical overflow and underflow in the model. Default: \code{1e-20}.
-#' @param cdp_control Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.
+#' @param seed An optional integer for setting the random seed for reproducibility. Default: \code{NULL}.
 #' @param add_intercept Logical. If \code{TRUE}, adds a column of ones (intercept) to the covariate matrices
 #' \code{X_train} and \code{X_test}. Default: \code{TRUE}.
 #'
@@ -171,7 +165,7 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
 #'    \item{post_lambda_F}{Posterior samples of lambda parameter in DP normal mixture on random-effects.}
 #'    \item{post_B}{Posterior samples of the coefficients in random effects.}
 #'    \item{post_random_effect_train}{Posterior samples of random effects for training data.}
-#'    \item{post_sigma}{Posterior samples of error deviation.}
+#'    \item{post_sigma}{Posterior samples of the error standard deviation.}
 #'    \item{post_expectation_y_train}{Posterior expectations of training data outcomes, equal to fixed-effects + random effects.}
 #'    \item{post_expectation_y_test}{Posterior expectations of testing data outcomes, equal to fixed-effects + random effects.}
 #'    \item{post_predictive_y_train}{Posterior predictive distributions for training outcomes, equal to fixed-effects + random effects + predictive residual.}
@@ -199,11 +193,11 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
 #'    subject_id_test = data$subject_id_test,
 #'    model = "BMTrees",
 #'    binary = FALSE,
-#'    nburn = 0L, npost = 1L, skip = 1L, verbose = FALSE, seed = 1
+#'    nburn = 0L, npost = 1L, verbose = FALSE, seed = 1
 #' )
 #' @rdname BMLMM_prediction
 #' @note
-#' This function utilizes modified C++ code originally derived from the
+#' This function uses modified C++ code originally derived from the
 #' BART3 package (Bayesian Additive Regression Trees). The original package
 #' was developed by Rodney Sparapani and is licensed
 #' under GPL-2. Modifications were made by Jungang Zou, 2024.
@@ -213,7 +207,7 @@ BMTrees_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_tes
 #' @export
 #' @useDynLib SBMTrees, .registration = TRUE
 #' @importFrom Rcpp sourceCpp
-BMLMM_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, skip = 1L, verbose = TRUE, seed = NULL, tol = 1e-20, add_intercept = TRUE, cdp_control = NULL){
+BMLMM_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test, Z_test, subject_id_test, model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"), binary = FALSE, nburn = 3000L, npost = 4000L, verbose = TRUE, seed = NULL, add_intercept = TRUE){
   if(!is.null(seed))
     set.seed(seed)
   n_train = dim(X_train)[1]
@@ -235,19 +229,20 @@ BMLMM_prediction = function(X_train, Y_train, Z_train, subject_id_train, X_test,
   Z = rbind(Z_train, Z_test)
   subject_id = c(subject_id_train, subject_id_test)
   obs_ind = c(rep(TRUE, n_train), rep(FALSE, n_test))
+  model = match.arg(model)
   if(model == "BMTrees")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, cdp_control = cdp_control)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE)
   else if(model == "BMTrees_R")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE, seed, tol, cdp_control = cdp_control)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, FALSE)
   else if(model == "BMTrees_RE")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE, seed, tol, cdp_control = cdp_control)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, TRUE)
   else if(model == "mixedBART")
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE, seed, tol, cdp_control = cdp_control)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, FALSE, FALSE)
   else
-    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE, seed, tol, cdp_control = cdp_control)
+    model = BMLMM_mcmc(X, Y, Z, subject_id, obs_ind, binary, nburn, npost, verbose, TRUE, TRUE)
   subj <- unique(as.character(subject_id_train)); d_z <- ncol(Z)
   cn <- paste0(rep(subj, times = d_z), "_coef", rep(seq_len(d_z), each = length(subj)))
   for (nm in c("post_B", "post_B_tau_samples")) if (!is.null(model[[nm]]) && ncol(model[[nm]]) == length(cn)) colnames(model[[nm]]) <- cn
-  return(list(post_beta = model$post_beta, post_lmm_train = model$post_x_hat, post_Sigma = model$post_Sigma, post_lambda_F = model$post_lambda, post_lambda_G = model$post_B_lambda, post_B = model$post_B, post_random_effect_train = model$post_random_effect, post_sigma = model$post_sigma, post_expectation_y_train = model$post_y_expectation, post_expectation_y_test = model$post_y_expectation_test, post_predictive_y_train = model$post_y_sample, post_predictive_y_test = model$post_y_sample_test, post_eta = model$post_tau_samples, post_mu = model$post_B_tau_samples))
+  return(list(post_beta = model$post_beta, post_lmm_train = model$post_x_hat, post_Sigma = model$post_Sigma, post_lambda_F = model$post_B_lambda, post_lambda_G = model$post_lambda, post_B = model$post_B, post_random_effect_train = model$post_random_effect, post_sigma = model$post_sigma, post_expectation_y_train = model$post_y_expectation, post_expectation_y_test = model$post_y_expectation_test, post_predictive_y_train = model$post_y_sample, post_predictive_y_test = model$post_y_sample_test, post_eta = model$post_tau_samples, post_mu = model$post_B_tau_samples))
 }
 

@@ -10,7 +10,7 @@ posterior_diagnostics(fit, params = NULL)
 \item{fit}{The list returned by one of the prediction functions, or a list of such lists, one per chain.}
 
 \item{params}{Names of the blocks to diagnose. Default: every numeric matrix or vector of draws in \code{fit}
-except the posterior predictive draws \code{post_predictive_y_train} and \code{post_predictive_y_test}.}
+except the posterior predictive draws \code{post_predictive_y_train} and \code{post_predictive_y_test} and the running times \code{timing}.}
 }
 \value{
 A list with

@@ -32,9 +32,9 @@ Default: \code{FALSE}.}
 \item{residual}{A character string specifying the distribution of the residual errors added to the training outcome.
 Options are:
 \itemize{
-\item \code{"normal"}: Standard normal distribution.
+\item \code{"normal"}: Normal distribution with mean 0 and standard deviation 5.
 \item \code{"normal_mixture"}: Mixture of two normal distributions.
-\item \code{"skewed_normal"}: Skew-normal distribution.
+\item \code{"skewed_normal"}: Extended skew-normal distribution.
 \item \code{"t3"}: Student's t-distribution with 3 degrees of freedom.
 \item \code{"t2"}: Student's t-distribution with 2 degrees of freedom.
 \item \code{"normal_mixture_hetero"}: Mixture of two normal distributions with different variances,
@@ -65,27 +65,27 @@ A list containing the following components:
 \item{X_pop}{A matrix of covariates for the entire population.}
 \item{y_pop}{A vector of "true" outcomes for the entire population (Signal + Random Effects).}
 \item{I}{A logical vector indicating which observations belong to the training set.}
-\item{X_src}{Duplicate of \code{X_train}, provided for convenience.}
-\item{Y_src}{Duplicate of \code{Y_train}, provided for convenience.}
+\item{X_src}{Duplicate of \code{X_train}.}
+\item{Y_src}{\code{Y_train} without the residual error.}
 }
 }
 \description{
-Generates synthetic longitudinal data with continuous outcomes, specifically designed for
+Generates synthetic longitudinal data with continuous outcomes for
 evaluating prediction models. The function creates a population of subjects with correlated covariates
-and outcomes, then splits them into training and testing sets. It offers flexible options for
-simulating non-normal random effects (e.g., skewed, mixtures, t-distributions) and residuals,
-as well as nonlinear relationships.
+and outcomes, then splits the observations into training and testing sets. Options are available for
+simulating non-normal random effects (e.g., skewed, mixtures, t-distributions) and residuals, as
+well as nonlinear relationships.
 }
 \details{
-The function first simulates correlated covariates \code{X} using a multivariate normal distribution,
+The function first simulates covariates \code{X} using a multivariate normal distribution,
 adding subject-specific random variations. The outcome \code{Y} is then constructed based on \code{X}
 (either linearly or nonlinearly) and combined with random effects \code{Z * Bi} drawn from the
 specified \code{randeff} distribution.
 
-The data is split into training and testing sets based on \code{train_prop}. Crucially, residual noise
-(specified by \code{residual}) is added \strong{only} to \code{Y_train}. The \code{Y_test} values represent
-the conditional mean (Fixed + Random Effects) and serve as the ground truth for prediction tasks
-aiming to recover the de-noised signal.
+The data is split into training and testing sets based on \code{train_prop}. Residual noise
+(specified by \code{residual}) is added \strong{only} to \code{Y_train}. The \code{Y_test} values equal
+the conditional mean (Fixed + Random Effects) without residual noise and serve as the ground truth
+for evaluating prediction accuracy.
 }
 \examples{
 sim_data <- simulation_prediction_conti(

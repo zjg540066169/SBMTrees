@@ -66,7 +66,7 @@ class bmlmm : public bm{
 public:
   ~bmlmm() override { }
 
-  bmlmm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true, Rcpp::Nullable<Rcpp::List> cdp_control = R_NilValue) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train, cdp_control) {     // Constructor
+  bmlmm(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double pi_CDP = 0.9, bool train = true) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, pi_CDP, train) {     // Constructor
     if(train){
       arma::mat copy_X = as_arma_mat(this->X);
       beta = update_beta(copy_X, as_arma_vec(this->Y - re - tau_samples), sigma);
@@ -77,7 +77,7 @@ public:
 
 
   static inline arma::mat as_arma_mat(const NumericMatrix& X) {
-    // const_cast is OK: Armadillo won’t write if you don't
+    // const_cast: the memory is not written through the returned matrix
     return arma::mat(const_cast<double*>(X.begin()), X.nrow(), X.ncol(), /*copy_aux_mem=*/false, /*strict=*/true);
   }
   static inline arma::vec as_arma_vec(const NumericVector& y) {
@@ -88,13 +88,10 @@ public:
     return(arma::inv_sympd(mat_X.t() * mat_X));
   }
 
-  arma::vec update_beta_mean(arma::mat mat_X, arma::vec mat_Y){
-    return(inv_X_T_X(mat_X) * mat_X.t() * mat_Y);
-  }
-
   arma::vec update_beta(arma::mat mat_X, arma::vec mat_Y, double sigma){
-    vec beta_mean = update_beta_mean(mat_X, mat_Y);
-    mat beta_var = inv_X_T_X(mat_X) * sigma * sigma;
+    const arma::mat V = inv_X_T_X(mat_X);
+    vec beta_mean = V * mat_X.t() * mat_Y;
+    mat beta_var = V * sigma * sigma;
     return (arma::vectorise(rmvnorm(1, beta_mean, beta_var)));
   }
 
@@ -125,7 +122,7 @@ public:
   void update_all(bool verbose = false) override{
     if(verbose)
       Rcout << "update BMLM" << std::endl;
-    if(binary){   // the probit latent at the start of the update, given the current X, beta, random effects and atoms (2026-11-01; see bmtrees.h)
+    if(binary){   // the probit latent at the start of the update, given the current X, beta, random effects and atoms (see bmtrees.h)
       NumericVector f_now = predict_fix(X);
       for(int i = 0; i < N; ++i){
         double m_i = f_now[i] + re[i] + tau_samples[i];
@@ -150,13 +147,14 @@ public:
       if(verbose)
         Rcout << "update DP residual" << std::endl;
       tau["sigma"] = sigma;
-      tau["sigma_fixed"] = binary;   // binary: sigma = 1 is not a parameter; the CDP scale move and collapsed sigma draw must not run (DP_lambda.h)
       tau =  update_DP_normal(residual, tau, 0, 0.5);
       tau_samples = tau["samples"];
       M = tau["M"];
       sigma = tau["sigma"];
-      if(binary)
+      if(binary){
         sigma = 1;
+        tau["sigma"] = 1.0;   // the scale drawn by cdp_scale_draw is discarded; the Polya-urn draw of new atoms uses tau["sigma"]
+      }
     }else{
       if(verbose)
         Rcout << "update sigma" << std::endl;
@@ -166,9 +164,9 @@ public:
     if(CDP_re){
       if(verbose)
         Rcout << "update DP random effects" << std::endl;
-      // unified CDP update with b integrated out, then b | rest, then Sigma | b, atoms (bm.h); then move R if both blocks are on
+      // random-effects CDP update with b integrated out, then b | rest, then Sigma | b, atoms (bm.h); then the joint allocation move if both blocks are on
       cdp_re_block(Y - tau_samples - lm_pre);
-      cdp_move_R(Y - lm_pre);
+      cdp_joint_alloc(Y - lm_pre);
     }else{
       Covariance = update_Covariance(clone(B), clone(B_tau_samples), inverse_wishart_matrix, d + 2, n_subject);
       cov = as<arma::mat>(Covariance);
@@ -181,12 +179,12 @@ public:
 
     if(verbose)
       Rcout << "update random effects" << std::endl;
-    re = cal_random_effects(z, subject_id, B, subject_to_B, Covariance, binary);
+    re = cal_random_effects(z, subject_id, B, subject_to_B);
 
-    // (the probit latent is drawn at the start of the next update; it was drawn here before 2026-11-01)
+    // (the probit latent is drawn at the start of the next update)
     set_row_re(row_id, re);
     new_subject_B.clear();
-    invalidate_density_cache();
+    invalidate_urn_cache();
   }
 
 
@@ -225,25 +223,3 @@ private:
 
 
 };
-
-// // [[Rcpp::export]]
-// List test(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary, bool nCDP_residual = false, bool CDP_re = false){
-//   //Rcout << "123" << std::endl;
-//   bmtrees a = bmtrees(Y, X, clone(Z), subject_id, row_id, binary, nCDP_residual, CDP_re);
-//   a.update_all(true);
-//   //a.update_all();
-//   //a.update_all();
-//   //Rcout << "456" << std::endl;
-//   //a.update_tree();
-//   //a.update_sigma();
-//   //a.update(true);
-//   List samples = a.posterior_sampling();
-//   NumericVector expect_Y = as<NumericVector>(samples["lm_pre"]) + as<NumericVector>(samples["re"]);
-//   return List::create(Named("sample") = a.posterior_sampling(), Named("X_hat_test") = a.predict(X, clone(Z), subject_id, row_id),Named("X_hat_test2") = a.predict(X, clone(Z), subject_id, row_id), Named("Y") = samples["y_predict"], Named("expect_Y") = expect_Y);
-//   //return a.posterior_sampling();
-//   //List post = a.posterior_sampling();
-//   //NumericVector predict_y = a.predict(X, Z, subject_id);
-//   //return a.posterior_sampling();
-//   //return a.a_test;
-//   //return List::create(Named("sample") = a.posterior_sampling(), Named("re") = a.get_re(), Named("samples") = a.get_tau_samples(), Named("Y") = a.get_Y());
-// }

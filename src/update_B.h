@@ -34,16 +34,13 @@
 #include "utils.h"
 #endif
 #include <cmath>
-#include <iostream>
-#include <unistd.h>
 
 using namespace Rcpp;
 using namespace std;
 
 // Per-subject Gibbs draw of b_i | rest ~ MVN(V (Cov^{-1} mu_i + Z_i' r_i / s^2),
-// V), V = (Cov^{-1} + Z_i'Z_i/s^2)^{-1} (Web Algorithm 1, Step 19). One pass
-// over rows accumulates Z'Z and Z'r per subject; same conditional distribution
-// as the previous per-subject Rcpp implementation, drawn as mu + chol(V) z.
+// V), V = (Cov^{-1} + Z_i'Z_i/s^2)^{-1}. One pass
+// over rows accumulates Z'Z and Z'r per subject; the draw is rmvnorm(1, mu, V) (RcppDist).
 inline void updateB_moments(NumericVector& re, NumericMatrix& Z, CharacterVector& subject_id, NumericMatrix& Mu, std::unordered_map<std::string, int>& subject_to_B, NumericMatrix& Covariance, double sigma, std::vector<arma::vec>& means, std::vector<arma::mat>& vars, std::vector<char>& seen){
   const int d = Z.ncol();
   const long N = subject_id.length();
@@ -89,36 +86,10 @@ NumericMatrix update_B(NumericVector re, NumericMatrix Z, CharacterVector subjec
   std::vector<char> seen;
   updateB_moments(re, Z, subject_id, Mu, subject_to_B, Covariance, sigma, means, vars, seen);
 
-  arma::vec zdraw(d);
   for(int s = 0; s < nsub; ++s){
     if(!seen[s]) continue;
-    arma::mat L = arma::chol(vars[s], "lower");
-    for(int c = 0; c < d; ++c) zdraw(c) = R::norm_rand();
-    arma::vec bs = means[s] + L * zdraw;
+    const arma::rowvec bs = rmvnorm(1, means[s], vars[s]);
     for(int c = 0; c < d; ++c) B(s, c) = bs(c);
   }
   return B;
-}
-
-// Unit-test hook: expose the deterministic posterior moments so they can be
-// verified from R against direct solve() computations on the same inputs.
-// [[Rcpp::export]]
-List test_updateB_moments(NumericVector re, NumericMatrix Z, CharacterVector subject_id, NumericMatrix Mu, NumericMatrix Covariance, double sigma){
-  std::unordered_map<std::string, int> subject_to_B = create_subject_to_B(subject_id);
-  std::vector<arma::vec> means;
-  std::vector<arma::mat> vars;
-  std::vector<char> seen;
-  updateB_moments(re, Z, subject_id, Mu, subject_to_B, Covariance, sigma, means, vars, seen);
-
-  const int d = Z.ncol();
-  const int nsub = subject_to_B.size();
-  NumericMatrix mean_out(nsub, d);
-  List var_out(nsub);
-  for(int s = 0; s < nsub; ++s){
-    for(int c = 0; c < d; ++c) mean_out(s, c) = means[s](c);
-    var_out[s] = wrap(vars[s]);
-  }
-  CharacterVector ids(nsub);
-  for(auto& kv : subject_to_B) ids[kv.second] = kv.first;
-  return List::create(Named("mean") = mean_out, Named("vars") = var_out, Named("ids") = ids);
 }

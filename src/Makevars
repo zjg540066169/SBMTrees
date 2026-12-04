@@ -1,19 +1,13 @@
-## Uncomment to set the C++ standard explicitly
-## Set the C++ standard to C++11
 CXX_STD = CXX17
 
 ## Include headers for Rcpp, RcppArmadillo, RcppDist, and RcppProgress
-PKG_CPPFLAGS = -DRCPP_NO_BOUNDS_CHECK -I$(R_HOME)/include -I../inst/include/ -I$(R_HOME)/include/Rcpp -I$(R_HOME)/include/RcppArmadillo -I$(R_HOME)/include/RcppDist -I$(R_HOME)/include/RcppProgress
+PKG_CPPFLAGS = -DRCPP_NO_BOUNDS_CHECK -I$(R_HOME)/include -I$(R_HOME)/include/Rcpp -I$(R_HOME)/include/RcppArmadillo -I$(R_HOME)/include/RcppDist -I$(R_HOME)/include/RcppProgress
 
 ## Base flags for C++ compilation
 PKG_CXXFLAGS =  # Optional: Optimization and warnings
 
-## Link libraries for BLAS and LAPACK
-## Check if we are on macOS or Linux and adjust accordingly
-ifeq ($(shell uname), Darwin)
-  ## macOS: Use OpenBLAS and Accelerate framework
-else
-  ## Linux: Use system's BLAS and LAPACK
+## Link libraries for BLAS and LAPACK (none on macOS)
+ifneq ($(shell uname), Darwin)
   PKG_LIBS = $(LAPACK_LIBS) $(BLAS_LIBS) $(FLIBS) -L$(R_HOME)/lib
 endif
 ## Link the BART support units needed by the threaded update (randomkit

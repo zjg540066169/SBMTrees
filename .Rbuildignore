@@ -5,3 +5,9 @@
 ^src/.*\.so$
 ^server$
 ^\.backup.*
+^c2b2$
+^amarel$
+^real_case$
+^JHS$
+^CLAUDE\.md$
+^\.github$

@@ -43,15 +43,14 @@ using namespace Rcpp;
 // effects, no imputation):
 //   y_i = BART(x_i) + eta_i + eps_i,  eta ~ CDP normal mixture,
 //   eps ~ N(0, sigma^2)  (probit latent scale with sigma = 1 when binary).
-// This is Web Algorithm 1/2 restricted to Steps 1-10. With
-// CDP_residual = false it reduces to plain BART, which serves as the
-// benchmark. Out-of-sample draws take eta from the Polya urn predictive
-// (predict_tau, eq. 5 of the paper); the centering constraint makes
-// E[eta] = 0, so the out-of-sample expectation is the BART fit itself.
+// With CDP_residual = false it reduces to plain BART, the
+// benchmark. Out-of-sample draws of eta are from the Polya urn predictive
+// (predict_tau); the centering constraint implies
+// E[eta] = 0, so the out-of-sample expectation equals the BART fit.
 // [[Rcpp::export]]
 List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool binary = false,
                 long nburn = 0, long npost = 3, bool verbose = true, bool CDP_residual = true,
-                Nullable<long> seed = R_NilValue, long ntrees = 200, double pi_CDP = 0.9, double k = 2.0, Nullable<List> cdp_control = R_NilValue){
+                long ntrees = 200, double pi_CDP = 0.9, double k = 2.0){
   NumericVector Y_obs = Y[obs_ind];
   NumericMatrix X_obs = row_matrix(X, obs_ind);
   NumericMatrix X_test = row_matrix(X, !obs_ind);
@@ -63,7 +62,7 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
   if(binary)
     for(long i = 0; i < N; ++i) Y_lat[i] = 2 * Y_original[i] - 1;
 
-  // rough residual-sd estimate to calibrate the DP base measure (S1)
+  // rough residual-sd estimate to calibrate the DP base measure
   double sig_est = sd(Y_lat);
   {
     long p = X_obs.ncol();
@@ -85,16 +84,15 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
   if(CDP_residual){
     M = pow((double)N, (double)(runif(1, 0, 0.5)[0]));
     tau = DP(List::create(Named("p") = 1, Named("sd") = binary ? 1.0 : sig_est, Named("pi") = pi_CDP),
-             M, sqrt((double)N), N, true);
-    cdp_attach(tau, cdp_control);
+             M, cdp_H((double)N), N);
     tau_samples = NumericVector(as<NumericMatrix>(tau["samples"])(_, 0));
   }
 
-  bart_model* tree = new bart_model(X_obs, Y_lat - tau_samples, 100L, false, false, false, ntrees, R_NilValue, k);
+  bart_model* tree = new bart_model(X_obs, Y_lat - tau_samples, 100L, false, false, false, ntrees, k);
   if(binary)
-    tree->update(1, 50, 50, 1, false, 10L);
+    tree->update(1, 50, 50, 1);
   else
-    tree->update(50, 50, 1, false, 10L);
+    tree->update(50, 50, 1);
   NumericVector tree_pre = colMeans(tree->predict(X_obs));
   double sigma = binary ? 1.0 : tree->get_sigma();
 
@@ -102,7 +100,7 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
 
   NumericMatrix post_sigma(npost, 1), post_M(npost, 1), post_lambda(npost, 1);
   NumericMatrix post_x_hat(npost, N), post_tau_samples(npost, N);
-  int H = (int)sqrt((double)N);
+  int H = (int)cdp_H((double)N);   // the truncation level of the residual block, as in the DP() call above
   NumericMatrix post_tau_position(npost, H), post_tau_pi(npost, H);
   NumericMatrix post_y_expectation(npost, N), post_y_sample(npost, N);
   NumericMatrix post_y_expectation_test(npost, N_test), post_y_sample_test(npost, N_test);
@@ -117,18 +115,18 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
     NumericVector Y_ = Y_lat - tau_samples;
     tree->set_data(X_obs, Y_);
     // one sweep of the trees, given the model's sigma
-    List tree_obj = tree->update(sigma, 0, 1, 1, false, 1L, false);
+    List tree_obj = tree->update(sigma, 0, 1, 1, false);
     tree_pre = as<NumericVector>(tree_obj["yhat.train.mean"]);
 
     NumericVector residual_tem = Y_lat - tree_pre;
     if(CDP_residual){
       NumericMatrix residual(N, 1, residual_tem.begin());
       tau["sigma"] = sigma;
-      tau["sigma_fixed"] = binary;   // binary: sigma = 1 is not a parameter; the CDP scale move and collapsed sigma draw must not run (DP_lambda.h)
       tau = update_DP_normal(residual, tau, 0, 0.5);
       tau_samples = NumericVector(as<NumericMatrix>(tau["samples"])(_, 0));
       M = tau["M"];
       sigma = binary ? 1.0 : as<double>(tau["sigma"]);
+      if(binary) tau["sigma"] = 1.0;   // the scale drawn by cdp_scale_draw is discarded; the Polya-urn draw of new atoms uses tau["sigma"]
     }else{
       double rss = sum(pow(residual_tem, 2.0));
       sigma = binary ? 1.0 : tree->get_invchi(N, rss);
@@ -178,7 +176,7 @@ List BCART_mcmc(NumericMatrix X, NumericVector Y, LogicalVector obs_ind, bool bi
           post_y_expectation_test(r, _) = fx;
         }
         for(long i2 = 0; i2 < N_test; ++i2){
-          double eta = CDP_residual ? predict_tau(tau, 1)(0, 0) : 0.0;
+          double eta = CDP_residual ? predict_tau(tau) : 0.0;
           double draw = R::rnorm(fx[i2] + eta, sigma);
           post_y_sample_test(r, i2) = binary ? ((draw >= 0) ? 1.0 : 0.0) : draw;
         }

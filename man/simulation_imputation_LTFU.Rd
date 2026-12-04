@@ -8,41 +8,46 @@ simulation_imputation_LTFU(
   NNY = TRUE,
   NNX = TRUE,
   n_subject = 1000,
-  seed = NULL
+  seed = NULL,
+  time_invariant = FALSE
 )
 }
 \arguments{
 \item{NNY}{A logical value. If \code{TRUE}, the outcome \code{Y} is generated using non-normal distributions
-(Skew-t random effects, t-distribution residuals). If \code{FALSE}, it uses standard Normal distributions.
+(multivariate t random effects, t-distribution residuals). If \code{FALSE}, it uses Normal distributions.
 Default: \code{TRUE}.}
 
 \item{NNX}{A logical value. If \code{TRUE}, the covariates \code{X_7} through \code{X_12} are generated using
-non-normal distributions (Mixture models, Skew-t random effects). If \code{FALSE}, they use standard Normal distributions.
+non-normal distributions (Mixture models, multivariate t random effects). If \code{FALSE}, they use Normal distributions.
 Default: \code{TRUE}.}
 
 \item{n_subject}{An integer specifying the number of subjects. Default: \code{1000}.}
 
 \item{seed}{An optional integer for setting the random seed to ensure reproducibility. Default: \code{NULL}.}
+
+\item{time_invariant}{A logical value. If \code{TRUE}, two time-invariant covariates (one value per subject) are added and
+enter \code{Y}: \code{X_13} (continuous) and \code{X_14} (binary), each missing in all rows of a subject or in none.
+Default: \code{FALSE}.}
 }
 \value{
 A list containing the following components:
 \describe{
 \item{data_E}{A data frame of the \strong{complete} data (ground truth) without any missing values.}
-\item{data_M}{A data frame of the \strong{incomplete} data, containing \code{NA}s introduced by intermittent missingness and significant LTFU.}
+\item{data_M}{A data frame of the \strong{incomplete} data, containing \code{NA}s introduced by intermittent missingness and LTFU.}
 \item{data_O}{A duplicate of \code{data_E} used internally for generating missingness probabilities.}
 \item{Z}{A matrix of random predictors (intercept and time slopes) used in generation.}
 \item{pair}{A matrix summarizing the missing data pattern (generated via \code{mice::md.pattern}).}
 }
 }
 \description{
-Generates synthetic longitudinal data specifically designed to stress-test
-imputation methods against \strong{Loss to Follow-up (Dropout)}. While it includes intermittent
-missingness, the parameters are tuned to simulate scenarios where subjects permanently leave
-the study based on their characteristics at specific time points.
+Generates synthetic longitudinal data for evaluating
+imputation methods under \strong{Loss to Follow-up (Dropout)}. While it includes
+intermittent missingness, the parameters produce a high proportion of
+subjects who permanently leave the study based on their characteristics at time point 3.
 }
 \details{
 The data generation process mirrors \code{\link{simulation_imputation}} regarding covariate structure (time-varying, non-linear, mixed types),
-but utilizes specific coefficients to drive the missingness mechanisms:
+but with different coefficients in the intermittent and dropout logits:
 
 \strong{1. Loss to Follow-up (LTFU):}
 Dropout is simulated based on the subject's state at \strong{time point 3}. A logistic model determines the probability of dropout using:
@@ -50,7 +55,7 @@ Dropout is simulated based on the subject's state at \strong{time point 3}. A lo
 \item The outcome \code{Y} at time 3.
 \item Covariates \code{X_1}, \code{X_2}, and \code{X_3} at time 3.
 }
-If a subject is selected for LTFU, all their observations for \strong{time points 4 and 5} are set to \code{NA}.
+If a subject is selected for LTFU, all their time-varying observations for \strong{time points 4 and 5} are set to \code{NA}.
 
 \strong{2. Intermittent Missingness:}
 Variable-specific missingness is applied to \code{X_7} through \code{X_12} using logistic models that depend on the concurrent outcome \code{Y},

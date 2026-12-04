@@ -28,7 +28,7 @@ for the training set. Default: \code{0.7}.}
 nonlinear function of the covariates. If \code{FALSE}, it is a linear combination. Default: \code{FALSE}.}
 
 \item{residual}{A character string specifying the link function (CDF) used to generate probabilities from the latent variable.
-This effectively acts as the error distribution assumption in a Generalized Linear Mixed Model (GLMM) context:
+This corresponds to the error distribution in a Generalized Linear Mixed Model (GLMM) context:
 \itemize{
 \item \code{"normal"}: Uses the standard normal CDF (Probit link).
 \item \code{"logistic"}: Uses the logistic CDF (Logit link).
@@ -60,12 +60,12 @@ A list containing the following components:
 \item{X_pop}{A matrix of covariates for the entire population.}
 \item{y_pop}{A vector of true probabilities for the entire population.}
 \item{I}{A logical vector indicating which observations belong to the training set.}
-\item{X_src}{Duplicate of \code{X_train}, provided for convenience.}
+\item{X_src}{Duplicate of \code{X_train}.}
 \item{Y_src}{Vector of true probabilities for the training set (unlike \code{Y_train} which is binary).}
 }
 }
 \description{
-Generates synthetic longitudinal data with binary outcomes, designed for evaluating
+Generates synthetic longitudinal data with binary outcomes for evaluating
 classification and prediction models. The function creates a latent continuous variable based on
 covariates and random effects, then converts it into binary outcomes using various link functions
 (corresponding to the \code{residual} argument).
@@ -77,7 +77,7 @@ using the CDF specified by \code{residual}.
 
 For the training set, the observed outcome \code{Y_train} is sampled from a Bernoulli distribution
 with probability \eqn{p}. For the testing set, the function returns the probability \eqn{p} itself (\code{Y_test}),
-allowing for precise evaluation of the model's ability to estimate propensity scores or risk.
+so that prediction error can be evaluated against the true probability.
 }
 \examples{
 # Simulate data with logistic link (Logit) and mixture of normal random effects

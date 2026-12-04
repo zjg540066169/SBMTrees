@@ -16,8 +16,7 @@ BMTrees_CS_prediction(
   seed = NULL,
   ntrees = 200,
   pi_DP = 0.9,
-  k = 2,
-  cdp_control = NULL
+  k = 2
 )
 }
 \arguments{
@@ -46,8 +45,6 @@ with \eqn{\sigma = 1}) or continuous. Default: \code{FALSE}.}
 \item{pi_DP}{A value between 0 and 1 for the empirical prior in the DP prior. Default: \code{0.9}.}
 
 \item{k}{A numeric value for the BART shrinkage parameter. Default: \code{2.0}.}
-
-\item{cdp_control}{Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.}
 }
 \value{
 A list containing posterior samples and predictions:
@@ -71,10 +68,10 @@ centered Dirichlet Process (CDP) normal mixture on the residuals:
 \eqn{y_i = BART(x_i) + \eta_i + \epsilon_i}. There are no random effects and no
 imputation; use \code{\link{BMTrees_prediction}} for longitudinal data. With
 \code{model = "BART"} the DP component is dropped and the function reduces to plain BART,
-which serves as a benchmark.
+usable as a benchmark.
 }
 \note{
-This function utilizes modified C++ code originally derived from the
+This function uses modified C++ code originally derived from the
 BART3 package (Bayesian Additive Regression Trees), developed by Rodney
 Sparapani, licensed under GPL-2. Modifications by Jungang Zou.
 }

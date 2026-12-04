@@ -10,54 +10,62 @@ sequential_imputation(
   Z = NULL,
   subject_id,
   type,
+  time_invariant = NULL,
   binary_outcome = FALSE,
   model = c("BMTrees", "BMTrees_R", "BMTrees_RE", "mixedBART"),
   outcome_model = c("BMTrees", "BMLM"),
   nburn = 0L,
   npost = 3L,
   skip = 1L,
+  ncores = 1,
   verbose = TRUE,
   seed = NULL,
-  tol = 1e-20,
   k = 2,
   ntrees = 200,
   reordering = TRUE,
   ordering = c("binary_asc", "continuous_asc", "binary_desc", "continuous_desc"),
-  pi_DP = 0.9,
-  ncores = 1,
-  cdp_control = NULL
+  pi_DP = 0.9
 )
 }
 \arguments{
-\item{X}{A matrix of missing covariates.}
+\item{X}{A matrix of covariates, possibly with missing values.}
 
-\item{Y}{A vector of missing outcomes (numeric or logical).}
+\item{Y}{A vector of outcomes, possibly with missing values (numeric or logical).}
 
 \item{Z}{A matrix of complete random predictors. Default: \code{NULL}.}
 
 \item{subject_id}{A vector of subject IDs corresponding to the rows of \code{X} and \code{Y}. Can be integer, factor, or character.}
 
-\item{type}{A vector indicating whether each covariate in \code{X} is binary (1) or continuous (0).}
+\item{type}{A vector indicating whether each covariate in \code{X} is \code{"binary"} (or 1) or \code{"continuous"} (or 0).}
+
+\item{time_invariant}{The covariates with one value per subject (e.g. baseline smoking status), given as a logical vector
+of length \code{ncol(X)}, as column positions (\code{c(1, 2, 4)}) or as column names (\code{c("X_1", "age")}).
+Observed values must agree within subject; a subject's observed value fills its other
+rows. A time-invariant covariate with missing values is imputed once per subject: its conditional model is fitted on one
+row per subject without random effects, the log-likelihood of all later variables is summed over the subject's observations,
+and the draw is shared by all of the subject's rows. When at least one time-invariant covariate has missing values, the
+time-invariant covariates are ordered before the time-varying ones (fully observed first).
+Default: \code{NULL} (all \code{FALSE}).}
 
 \item{binary_outcome}{A logical value indicating whether the outcome \code{Y} is binary. Default: \code{FALSE}.}
 
-\item{model}{A character vector specifying the imputation model for the covariates. Options are \code{"BMTrees"} (default),
+\item{model}{A character vector specifying the imputation model for the covariates and the DP components of the outcome model. Options are \code{"BMTrees"} (default),
 \code{"BMTrees_R"} (residual DP), \code{"BMTrees_RE"} (random effect DP), and \code{"mixedBART"}.}
 
 \item{outcome_model}{A character vector specifying the model used for the outcome. Options are \code{"BMTrees"} (default) or
-\code{"BMLM"} (Bayesian Mixed Linear Model). If \code{"BMLM"} is selected, posterior estimates for beta and sigma are returned.}
+\code{"BMLM"} (Bayesian Mixed Linear Model). If \code{"BMLM"} is selected, posterior samples of beta are also returned.}
 
 \item{nburn}{An integer specifying the number of burn-in iterations. Default: \code{0}.}
 
 \item{npost}{An integer specifying the number of sampling iterations. Default: \code{3}.}
 
-\item{skip}{An integer specifying the interval for keeping samples in the sampling phase. Default: \code{1}.}
+\item{skip}{An integer specifying the thinning interval for the imputed data sets. Default: \code{1}.}
 
-\item{verbose}{A logical value indicating whether to display progress and MCMC information. Default: \code{TRUE}.}
+\item{ncores}{Number of threads. With \code{ncores > 1} the BART updates of the conditional models run in parallel, and so do the prediction batches and the density loops of the imputation step. The tree draws then use a private random stream for each conditional model, seeded from R's random number generator, and all other random draws are made on the main thread. The sampling algorithm does not change and a fit is reproducible for a given seed and \code{ncores}, but \code{ncores > 1} and \code{ncores = 1} give different chains for the same seed. Default: \code{1}.}
+
+\item{verbose}{A logical value indicating whether to display MCMC information (TRUE) or a progress bar (FALSE). Default: \code{TRUE}.}
 
 \item{seed}{A random seed for reproducibility. Default: \code{NULL}.}
-
-\item{tol}{A small numerical tolerance to prevent numerical overflow or underflow in the model. Default: \code{1e-20}.}
 
 \item{k}{A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values. Default: \code{2.0}.}
 
@@ -65,17 +73,13 @@ sequential_imputation(
 
 \item{reordering}{A logical value indicating whether to apply a reordering strategy for sorting covariates based on missingness. Default: \code{TRUE}.}
 
-\item{ordering}{The order of the conditional models when \code{reordering = TRUE}. Fully observed covariates always come first.
+\item{ordering}{The order of the conditional models when \code{reordering = TRUE}. Fully observed covariates come first within the time-invariant and within the time-varying groups.
 \code{"binary_asc"} (default): binary covariates from fewer to more missing values, then continuous covariates from fewer to more.
 \code{"continuous_asc"}: continuous covariates then binary covariates, each from fewer to more missing values.
 \code{"binary_desc"}: binary covariates then continuous covariates, each from more to fewer missing values.
 \code{"continuous_desc"}: continuous covariates then binary covariates, each from more to fewer missing values.}
 
 \item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
-
-\item{ncores}{Number of threads. With \code{ncores > 1} the BART updates of the conditional models run in parallel, and so do the prediction batches and the Table 1 density loops of the imputation step. Every random draw stays on the main thread in its original order, so the threads change the running time only, not the sampler (the same seed gives the same results as \code{ncores = 1}). Default: \code{1}.}
-
-\item{cdp_control}{Settings of the centred-DP samplers, a list made by \code{\link{cdp_control}}. The default \code{NULL} keeps the plain Gibbs update.}
 }
 \value{
 A list containing:
@@ -86,24 +90,24 @@ A list containing:
 for the residual DP (models \code{"BMTrees"} and \code{"BMTrees_R"}) the concentration \code{M}, the scale \code{lambda} and the number of occupied clusters \code{K_residual};
 for the random-effects DP (models \code{"BMTrees"} and \code{"BMTrees_RE"}) \code{M_re}, \code{B_lambda} and \code{K_re};
 and always the upper triangle of the random-effects covariance matrix, \code{Sigma_1_1}, \code{Sigma_1_2}, ...}
-\item{timing}{A named vector of seconds: \code{update_sec} in the model updates, \code{impute_sec} in the imputation step, of which \code{predict_sec} in the prediction batches, \code{density_sec} in the density loops and \code{proposal_sec} in the proposals, and \code{ncores}.}
+\item{timing}{A named vector of seconds: \code{update_sec} in the model updates, \code{impute_sec} in the imputation step, of which \code{predict_sec} in the prediction batches, \code{density_sec} in the density loops and \code{proposal_sec} in the proposals of the time-varying covariates, and \code{ncores}.}
 }
 \description{
 Implements sequential imputation for missing covariates and outcomes in longitudinal data.
-The function uses a Bayesian non-parametric framework with mixed-effects models to handle both
+The function uses a Bayesian non-parametric framework with mixed-effects models that accommodate both
 normal and non-normal random effects and errors. It sequentially imputes missing values by constructing
-univariate models in a fixed order, initializing with LOCF/NOCB, and ensuring consistency with a valid joint distribution.
+univariate models in a fixed order, initializing with LOCF/NOCB, with imputations consistent with a valid joint distribution.
 }
 \details{
-The function builds on the Bayesian Trees Mixed-Effects Model (BMTrees), which extends Mixed-Effects
-BART by using centralized Dirichlet Process Normal Mixture priors. This framework handles non-normal
-random effects and errors, addresses model misspecification, and captures complex relationships.
+The function extends the Bayesian Trees Mixed-Effects Model (BMTrees), which extends Mixed-Effects
+BART by using centralized Dirichlet Process Normal Mixture priors for non-normal
+random effects and errors. This framework reduces sensitivity to model misspecification and models complex relationships.
 
 The algorithm initializes missing values using Last Observation Carried Forward (LOCF) and Next Observation Carried Backward (NOCB)
 before starting the MCMC sequential imputation process.
 }
 \note{
-This function utilizes modified C++ code originally derived from the
+This function uses modified C++ code originally derived from the
 BART3 package (Bayesian Additive Regression Trees). The original package
 was developed by Rodney Sparapani and is licensed
 under GPL-2. Modifications were made by Jungang Zou, 2024.

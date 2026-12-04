@@ -4,20 +4,30 @@
 \alias{simulation_imputation}
 \title{Simulate Longitudinal Data with Missing Values for Imputation}
 \usage{
-simulation_imputation(NNY = TRUE, NNX = TRUE, n_subject = 1000, seed = NULL)
+simulation_imputation(
+  NNY = TRUE,
+  NNX = TRUE,
+  n_subject = 1000,
+  seed = NULL,
+  time_invariant = FALSE
+)
 }
 \arguments{
 \item{NNY}{A logical value. If \code{TRUE}, the outcome \code{Y} is generated using non-normal distributions
-(Skew-t random effects, t-distribution residuals). If \code{FALSE}, it uses standard Normal distributions.
+(multivariate t random effects, t-distribution residuals). If \code{FALSE}, it uses Normal distributions.
 Default: \code{TRUE}.}
 
 \item{NNX}{A logical value. If \code{TRUE}, the covariates \code{X_7} through \code{X_12} are generated using
-non-normal distributions (Mixture models, Skew-t random effects). If \code{FALSE}, they use standard Normal distributions.
+non-normal distributions (Mixture models, multivariate t random effects). If \code{FALSE}, they use Normal distributions.
 Default: \code{TRUE}.}
 
 \item{n_subject}{An integer specifying the number of subjects. Default: \code{1000}.}
 
 \item{seed}{An optional integer for setting the random seed to ensure reproducibility. Default: \code{NULL}.}
+
+\item{time_invariant}{A logical value. If \code{TRUE}, two time-invariant covariates (one value per subject) are added and
+enter \code{Y}: \code{X_13} (continuous) and \code{X_14} (binary), each missing in all rows of a subject or in none.
+Default: \code{FALSE}.}
 }
 \value{
 A list containing the following components:
@@ -30,13 +40,13 @@ A list containing the following components:
 }
 }
 \description{
-Generates synthetic longitudinal data specifically designed to evaluate
-missing data imputation methods. The function creates a complex dataset with:
+Generates synthetic longitudinal data for evaluating
+missing data imputation methods. The function creates a dataset with:
 \itemize{
 \item \strong{Time-varying covariates} with autoregressive structures and random effects.
 \item \strong{Non-linear relationships} and interactions between covariates.
 \item \strong{Mixed data types} (continuous and binary/logical).
-\item \strong{Non-normal Distributions} (optional) for both random effects and residuals (Skew-t, t-distribution).
+\item \strong{Non-normal Distributions} (optional) for both random effects and residuals (multivariate t, t-distribution).
 \item \strong{Missing Data Mechanisms}:
 \itemize{
 \item \emph{Intermittent Missingness}: Generated via logistic models conditioned on outcomes and other covariates.
@@ -45,16 +55,16 @@ missing data imputation methods. The function creates a complex dataset with:
 }
 }
 \details{
-The simulation process creates 12 covariates (\code{X_1} to \code{X_12}):
+The simulation process creates 12 time-varying covariates (\code{X_1} to \code{X_12}):
 \itemize{
 \item \code{X_1} to \code{X_6}: Base covariates generated via multivariate normal distributions with autoregressive sigma. \code{X_4, X_5, X_6} are converted to binary.
 \item \code{X_7} to \code{X_12}: Derived covariates dependent on the base set, involving non-linear transformations (squares, logs, interactions).
 }
 
-Missingness is introduced in two stages:
+Missingness of the time-varying variables is introduced in two stages:
 \enumerate{
 \item \strong{Intermittent Missingness}: For variables \code{X_7} to \code{X_12}, missingness indicators are drawn from Bernoulli distributions where the probability depends on the outcome \code{Y} and other covariates.
-\item \strong{Dropout}: A "Loss to Follow-up" indicator is generated based on data at time point 3. If a subject drops out, all values for time points 4 and 5 become \code{NA}.
+\item \strong{Dropout}: A "Loss to Follow-up" indicator is generated based on data at time point 3. If a subject drops out, all time-varying values for time points 4 and 5 become \code{NA}.
 }
 }
 \examples{

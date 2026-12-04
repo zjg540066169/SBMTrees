@@ -6,21 +6,13 @@ makePositiveDefinite <- function(A, epsilon = 1e-8) {
 
 
 
-get_inverse_wishart_matrix2 = function(X, Y, Z, subject_id, subject_to_B, binary = FALSE){
+get_inverse_wishart_matrix2 = function(X, Y, Z, subject_id){
   constant_cols <- apply(X, 2, function(x) stats::var(x) == 0)
   non_constant_cols <- !constant_cols
   X[, constant_cols] = scale(X[, constant_cols], center = TRUE, scale = FALSE)
   X[, non_constant_cols] <- scale(X[, non_constant_cols])
 
-  if(!binary){
-    suppressMessages(lmm <- lme4::lmer(Y ~ 0 + X + (0 + Z|subject_id), REML = TRUE))
-    coe = as.matrix(lme4::ranef(lmm)[[1]])
-    coe = (coe[names(subject_to_B),])
-  }else{
-    suppressMessages(lmm <- lme4::glmer(as.factor(Y) ~ 0 + X + (0 + Z|subject_id), family = stats::binomial(link = "logit")))
-    coe = as.matrix(lme4::ranef(lmm)[[1]])
-    coe = (coe[names(subject_to_B),])
-  }
+  suppressMessages(lmm <- lme4::lmer(Y ~ 0 + X + (0 + Z|subject_id), REML = TRUE))
 
   co = as.matrix(Matrix::bdiag(lme4::VarCorr(lmm)))
   svd_A <- svd(co)
@@ -55,7 +47,7 @@ get_inverse_wishart_matrix2 = function(X, Y, Z, subject_id, subject_to_B, binary
     co = (co + t(co)) / 2
 
   }
-  return(list(coe = as.matrix(coe), sigma = stats::sigma(lmm), covariance = as.matrix(co)))
+  return(list(sigma = stats::sigma(lmm), covariance = as.matrix(co)))
 }
 
 bartModelMatrix=function(X, numcut=0L, usequants=FALSE, type=7,
@@ -82,7 +74,6 @@ bartModelMatrix=function(X, numcut=0L, usequants=FALSE, type=7,
         X[[i]]=cbind(X[[i]])
         colnames(X[[i]])=xnm[i]
         grp=c(grp, 1)
-        ##grp=c(grp, i)
       }
     }
     Xtemp=cbind(X[[1]])
@@ -91,7 +82,6 @@ bartModelMatrix=function(X, numcut=0L, usequants=FALSE, type=7,
   }
   else if(X.class=='numeric' | X.class=='integer') {
     X=cbind(as.numeric(X))
-    ##grp=1
   }
   else if(X.class=='NULL') return(X)
   else if(X.class!='matrix')
@@ -171,11 +161,6 @@ bartModelMatrix=function(X, numcut=0L, usequants=FALSE, type=7,
 
 AR = function (rho, p)
 {
-  sigma <- matrix(0, nrow = p, ncol = p)
-  for (i in 1:p) {
-    for (j in 1:i) {
-      sigma[i, j] <- sigma[j, i] <- rho^(i - j)
-    }
-  }
+  sigma <- stats::toeplitz(rho^(0:(p - 1)))
   return(sigma)
 }

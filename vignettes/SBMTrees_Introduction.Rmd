@@ -16,14 +16,14 @@ knitr::opts_chunk$set(
 
 
 # Introduction
-The R package SBMTrees (Sequential Imputation with Bayesian Trees Mixed-Effects Models) provides a powerful Bayesian non-parametric framework for prediction and imputing missing covariates and outcomes in longitudinal data under the Missing at Random (MAR) assumption. The package leverages centralized Dirichlet Process (CDP) Normal Mixture priors to model non-normal random effects and errors, offering robust handling of model misspecification and capturing complex relationships in longitudinal data.
+The R package SBMTrees (Sequential Imputation with Bayesian Trees Mixed-Effects Models) implements a Bayesian non-parametric framework for prediction and imputation of missing covariates and outcomes in longitudinal data under the Missing at Random (MAR) assumption. The package uses centralized Dirichlet Process (CDP) Normal Mixture priors to model non-normal random effects and errors, reducing sensitivity to model misspecification and modeling complex relationships in longitudinal data.
 
 This vignette introduces the key functionalities of the package, including:
 
 * Prediction: Using `BMTrees_prediction` to predict longitudinal outcomes.
 * Imputation: Using `sequential_imputation` for imputing missing values.
 
-# Install and load the package
+# Load the packages
 ```{r setup}
 library(SBMTrees)
 library(mitml)
@@ -45,7 +45,7 @@ data <- simulation_prediction_conti(
 
 ```
 
-We then run the prediction model `BMTrees`, with 1 burn-in iterations and 1 posterior samples. The number of burn-in and posterior iterations should be increase to 4000 and 4000, respectively. Here we only use the small numbers to simply debug.
+We then run the prediction model `BMTrees`, with 1 burn-in iteration and 1 posterior sample. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively. The small numbers here are for demonstration only.
 ```{r prediction}
 # Fit the predictive model
 model <- BMTrees_prediction(
@@ -58,7 +58,7 @@ model <- BMTrees_prediction(
    subject_id_test = data$subject_id_test,
    model = "BMTrees",
    binary = FALSE,
-   nburn = 1L, npost = 1L, skip = 1L, verbose = FALSE, seed = 1234
+   nburn = 1L, npost = 1L, verbose = FALSE, seed = 1234
  )
 
 # Posterior expectation for the testing dataset
@@ -66,7 +66,7 @@ posterior_predictions <- model$post_predictive_y_test
 head(colMeans(posterior_predictions))
 ```
 
-To evaluate the model's predictive performance, we compute the Mean Absolute Error (MAE), and the Mean Square Error (MSE). We also calculate the 95% posterior predictive intervals to check coverage, and visualize the results using scatterplots of true versus predicted values. 
+To evaluate predictive performance, we compute the Mean Absolute Error (MAE) and the Mean Squared Error (MSE). We also calculate the 95% posterior predictive intervals to check coverage, and visualize the results using a scatterplot of true versus predicted values. 
 
 ```{r prediction_evaluation}
 point_predictions = colMeans(posterior_predictions)
@@ -99,7 +99,7 @@ abline(0, 1, col = "red") # Add a 45-degree reference line
 
 
 # Multiple Imputation
-The `sequential_imputation` function is used to impute missing covariates and outcomes in longitudinal data. Below is an example of how to generate longitudinal data with MAR missing, and run imputations.
+The `sequential_imputation` function is used to impute missing covariates and outcomes in longitudinal data. Below is an example of how to generate longitudinal data with missing values under MAR, and run imputations.
 ```{r imputation_sim}
 # Simulate data with missing values
 data <- simulation_imputation(NNY = TRUE, NNX = TRUE, 
@@ -107,7 +107,7 @@ data <- simulation_imputation(NNY = TRUE, NNX = TRUE,
 
 ```
 
-We then run the sequential imputation with `BMTrees`, with 2 posterior iterations, and sample one posterior sample for every posterior iterations, ensuring 2 multiply-imputed sets are generated. The number of burn-in and posterior iterations should be increase to 4000 and 4000, respectively. Here we only use the small numbers to simply debug.
+We then run the sequential imputation with `BMTrees`, with 2 posterior iterations and a thinning interval of 1, so that 2 multiply-imputed sets are generated. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively. The small numbers here are for demonstration only.
 ```{r imputation}
 imputed_model <- sequential_imputation(X = data$data_M[,3:14], Y = data$data_M$Y, Z = data$Z,
    subject_id = data$data_M$subject_id, type = c(0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1),
@@ -119,7 +119,7 @@ imputed_data <- imputed_model$imputed_data
 dim(imputed_data) # Dimensions: posterior samples x observations x variables
 ```
 
-To evaluate the model's imputation performance, we apply Rubin`s rule to estimate linear mixed-effects model on the multiply-imputed sets.
+To evaluate imputation performance, we apply Rubin's rule to estimate a linear mixed-effects model on the multiply-imputed sets.
 ```{r imputation_evaluation}
 # create structure which can be used in mitml
 MI_data = list()
@@ -127,7 +127,7 @@ for (i in 1:dim(imputed_data)[1]) {
   MI_data[[i]] = cbind(as.data.frame(imputed_data[i,,]), data$Z, data$data_M$subject_id)
   colnames(MI_data[[i]]) = c(colnames(data$data_M[,3:14]), "Y", "Z1", "Z2", "subject_id")
 }
-MI_data <- as.mitml.list(MI_data)  # Replace with actual datasets
+MI_data <- as.mitml.list(MI_data)  # Convert to mitml list for pooling
 # Fit the model on each imputed dataset
 lmm_results <- with(MI_data, lmer(Y ~ X_1 + X_2 + X_3 + X_4 + X_5 + X_6
                                   + X_7 + X_8 + X_9 + X_10 + X_11 + X_12
@@ -142,9 +142,9 @@ print(pooled_results)
 ```
 
 # Summary
-The SBMTrees package provides flexible tools for handling missing values and making predictions in longitudinal data. By leveraging Bayesian non-parametric methods, it effectively addresses challenges associated with model misspecification, non-normal random effects, and non-normal errors.
+The SBMTrees package provides functions for imputing missing values and making predictions in longitudinal data. Using Bayesian non-parametric methods, it reduces sensitivity to model misspecification and accommodates non-normal random effects and non-normal errors.
 
-For further details, please refer to the package documentation and the paper: Nonparametric Bayesian Additive Regression Trees for Predicting and Handling Missing Covariates and Outcomes in Longitudinal Data.
+For further details, please refer to the package documentation and the paper: Nonparametric Bayesian Additive Regression Trees for Prediction and Missing Data Imputation in Longitudinal Studies.
 
 
 # License

@@ -59,6 +59,8 @@
 #include "update_Covariance.h"
 #include <cmath>
 #endif
+#include <cstdint>
+#include <limits>
 
 using namespace Rcpp;
 
@@ -66,14 +68,14 @@ class bmtrees : public bm{
 public:
   ~bmtrees() override { delete tree; }
 
-  bmtrees(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, double tol=1e-40, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true, Rcpp::Nullable<Rcpp::List> cdp_control = R_NilValue, bool no_re = false) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, tol, ntrees, k, pi_CDP, train, cdp_control, no_re) {     // Constructor
+  bmtrees(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary = false, bool CDP_residual = false, bool CDP_re = false, int ntrees = 200, double k = 2.0, double pi_CDP = 0.9, bool train = true, bool no_re = false) : bm(Y, X, Z, subject_id, row_id, binary, CDP_residual, CDP_re, pi_CDP, train, no_re) {     // Constructor
     tree = nullptr;
     if(train){
-      tree = new bart_model(this->X, this->Y - re - tau_samples, 100L, false, false, false,  ntrees, R_NilValue, k);
+      tree = new bart_model(this->X, this->Y - re - tau_samples, 100L, false, false, false,  ntrees, k);
       if(binary){
-        tree -> update(1, 50, 50, 1, false, 10L);
+        tree -> update(1, 50, 50, 1);
       }else
-        tree -> update(50, 50, 1, false, 10L);
+        tree -> update(50, 50, 1);
 
       tree_pre = colMeans(tree->predict(this->X));
       sigma = binary ? 1.0 : tree->get_sigma();
@@ -84,20 +86,16 @@ public:
     NumericVector Y_hat = re + tau_samples + tree_pre;
     if(!binary){
       double rss = sum(pow(this->Y - Y_hat, 2));
-      if(!CDP_residual)
-        sigma = tree -> get_invchi(N, rss);
-      else
-        sigma = tau["sigma"];
+      sigma = tree -> get_invchi(N, rss);
     }else{
       sigma = 1;
     }
   }
 
-  // Binary model (2026-11-01, the order of pbart_model.h in ICE_FB): the probit latent y* is drawn at the START of every
+  // Binary model: the probit latent y* is drawn at the start of every
   // update from its full conditional given the current trees at the current X (predictors may have been imputed since the
-  // last sweep), the current random effects and residual atoms and the observed 0/1; the trees, the residual CDP and the
-  // random effects are then updated given this y*. Previously y* was carried over from the end of the previous update,
-  // i.e. it was conditional on the old predictors (Web Algorithm step order).
+  // last sweep), the current random effects and residual atoms and the current 0/1 (observed or imputed); the trees, the residual CDP and the
+  // random effects are then updated given this y*.
   void redraw_latent(){
     if(!binary) return;
     NumericVector f_now = predict_fix(X);
@@ -116,27 +114,8 @@ public:
     NumericVector Y_ = Y - re - tau_samples;
     tree->set_data(X, Y_);
     // one sweep of the trees, given the model's sigma
-    List tree_obj = tree -> update(sigma, 0, 1, 1, false, 1L, false);
+    List tree_obj = tree -> update(sigma, 0, 1, 1, false);
     tree_pre = tree_obj["yhat.train.mean"];
-    // if(CDP_re || CDP_residual)
-    //   tree_pre_mean = mean(tree_pre);
-    // else
-    //   tree_pre_mean = 0;
-    // tree_pre = tree_pre - tree_pre_mean;
-  }
-
-  void set_tree(List tree){
-    //this->tree = tree;
-    tree_pre = tree["yhat.train.mean"];
-
-    sigma = 1;
-    if(!binary){
-      sigma = tree["sigma.mean"];
-    }
-  }
-
-  List get_tree(){
-    return this->tree -> get_tree_object();;
   }
 
   void update_all(bool verbose = false) override{
@@ -148,9 +127,9 @@ public:
   }
 
   // Threaded-update split: prep/core/post together do exactly what
-  // update_tree() does (set_data and finalize are Rcpp -> main thread; the
+  // update_tree() does (set_data and finalize are Rcpp, main thread only; the
   // draws in update_core run off-thread on the rk stream), and update_rest()
-  // is the remainder of update_all(). Serial callers keep using update_all().
+  // is the remainder of update_all(). The serial path uses update_all().
   void update_tree_prep() override{
     redraw_latent();   // main thread (R RNG), before the threaded sweep
     NumericVector Y_ = Y - re - tau_samples;
@@ -171,7 +150,7 @@ public:
 
   void seed_tree_rng() override{
     if(tree)
-      tree->seed_rk((unsigned long)(R::unif_rand() * 4294967295.0));
+      tree->seed_rk(static_cast<unsigned long>(R::unif_rand() * static_cast<double>(std::numeric_limits<std::uint32_t>::max())));
   }
 
   void update_after_tree(bool verbose = false){
@@ -184,13 +163,14 @@ public:
       if(verbose)
         Rcout << "update DP residual" << std::endl;
       tau["sigma"] = sigma;
-      tau["sigma_fixed"] = binary;   // binary: sigma = 1 is not a parameter; the CDP scale move and collapsed sigma draw must not run (DP_lambda.h)
       tau =  update_DP_normal(residual, tau, 0, 0.5);
       tau_samples = tau["samples"];
       M = tau["M"];
       sigma = tau["sigma"];
-      if(binary)
+      if(binary){
         sigma = 1;
+        tau["sigma"] = 1.0;   // the scale drawn by cdp_scale_draw is discarded; the Polya-urn draw of new atoms uses tau["sigma"]
+      }
     }else{
       if(verbose)
         Rcout << "update sigma" << std::endl;
@@ -198,13 +178,13 @@ public:
     }
 
     if(no_re){
-      // subject-level model (time-invariant covariate): no random effects, re stays 0, nothing to update for B / Covariance
+      // subject-level model (time-invariant covariate): no random effects, re is 0, B / Covariance are not updated
     }else if(CDP_re){
       if(verbose)
         Rcout << "update DP random effects" << std::endl;
-      // unified CDP update with b integrated out, then b | rest, then Sigma | b, atoms (bm.h); then move R if both blocks are on
+      // random-effects CDP update with b integrated out, then b | rest, then Sigma | b, atoms (bm.h); then the joint allocation move if both blocks are on
       cdp_re_block(Y - tau_samples - tree_pre);
-      cdp_move_R(Y - tree_pre);
+      cdp_joint_alloc(Y - tree_pre);
     }else{
       Covariance = update_Covariance(clone(B), clone(B_tau_samples), inverse_wishart_matrix, d + 2, n_subject);
       cov = as<arma::mat>(Covariance);
@@ -218,12 +198,12 @@ public:
     if(verbose)
       Rcout << "update random effects" << std::endl;
     if(!no_re)
-      re = cal_random_effects(z, subject_id, B, subject_to_B, Covariance, binary);
+      re = cal_random_effects(z, subject_id, B, subject_to_B);
 
-    // (the probit latent is drawn at the start of the next update, redraw_latent(); it was drawn here before 2026-11-01)
+    // (the probit latent is drawn at the start of the next update, redraw_latent())
     set_row_re(row_id, re);
     new_subject_B.clear();
-    invalidate_density_cache();
+    invalidate_urn_cache();
   }
 
 
@@ -262,25 +242,3 @@ private:
   NumericVector tree_pre;
 
 };
-
-// // [[Rcpp::export]]
-// List test(NumericVector Y, NumericMatrix X, NumericMatrix Z, CharacterVector subject_id, IntegerVector row_id, bool binary, bool nCDP_residual = false, bool CDP_re = false){
-//   //Rcout << "123" << std::endl;
-//   bmtrees a = bmtrees(Y, X, clone(Z), subject_id, row_id, binary, nCDP_residual, CDP_re);
-//   a.update_all(true);
-//   //a.update_all();
-//   //a.update_all();
-//   //Rcout << "456" << std::endl;
-//   //a.update_tree();
-//   //a.update_sigma();
-//   //a.update(true);
-//   List samples = a.posterior_sampling();
-//   NumericVector expect_Y = as<NumericVector>(samples["tree_pre"]) + as<NumericVector>(samples["re"]);
-//   return List::create(Named("sample") = a.posterior_sampling(), Named("X_hat_test") = a.predict(X, clone(Z), subject_id, row_id),Named("X_hat_test2") = a.predict(X, clone(Z), subject_id, row_id), Named("Y") = samples["y_predict"], Named("expect_Y") = expect_Y);
-//   //return a.posterior_sampling();
-//   //List post = a.posterior_sampling();
-//   //NumericVector predict_y = a.predict(X, Z, subject_id);
-//   //return a.posterior_sampling();
-//   //return a.a_test;
-//   //return List::create(Named("sample") = a.posterior_sampling(), Named("re") = a.get_re(), Named("samples") = a.get_tau_samples(), Named("Y") = a.get_Y());
-// }

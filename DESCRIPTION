@@ -13,12 +13,12 @@ Author: Jungang Zou [aut, cre],
   Jean-Sebastien Roy [ctb]
 Authors@R: c(person("Jungang", "Zou", role = c("aut", "cre"), email = "jungang.zou@gmail.com"), person("Liangyuan", "Hu", role = "aut"), person("Robert", "McCulloch", role = "ctb"), person("Rodney", "Sparapani", role = "ctb"), person("Charles", "Spanbauer", role = "ctb"), person("Robert", "Gramacy", role = "ctb"), person("Jean-Sebastien", "Roy", role = "ctb"))
 Maintainer: Jungang Zou <jungang.zou@gmail.com>
-Description: Implements a sequential imputation framework using Bayesian Mixed-Effects Trees ('SBMTrees') for handling missing data in longitudinal studies. The package supports a variety of models, including non-linear relationships and non-normal random effects and residuals, leveraging Dirichlet Process priors for increased flexibility. Key features include handling Missing at Random (MAR) longitudinal data, imputation of both covariates and outcomes, and generating posterior predictive samples for further analysis. The methodology is designed for applications in epidemiology, biostatistics, and other fields requiring robust handling of missing data in longitudinal settings.
+Description: Implements a sequential imputation framework using Bayesian Trees Mixed-Effects Models ('SBMTrees') for missing data in longitudinal studies. The package supports models with non-linear relationships and non-normal random effects and residuals, using Dirichlet Process priors. Key features include imputation under the Missing at Random (MAR) assumption for both covariates and outcomes, and generation of posterior predictive samples for further analysis. The methodology applies to epidemiology, biostatistics, and other fields with missing data in longitudinal settings.
 License: GPL-2
 Encoding: UTF-8
 Depends: R (>= 4.1.0)
 Imports: Rcpp, lme4, Matrix, arm, dplyr, mvtnorm, sn, mice, nnet, MASS
-LinkingTo: Rcpp, RcppArmadillo, RcppDist, RcppProgress, pg
+LinkingTo: Rcpp, RcppArmadillo, RcppDist, RcppProgress
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.3.3
 SystemRequirements: GNU make

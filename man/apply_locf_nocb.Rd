@@ -19,9 +19,9 @@ A data.frame with the same dimensions as \code{X} but with all missing values im
 }
 \description{
 Imputes missing values in longitudinal data using a hierarchical three-step strategy
-to ensure complete data for model initialization. The process prioritizes within-subject information
-using Last Observation Carried Forward (LOCF) and Next Observation Carried Backward (NOCB),
-falling back to cross-sectional summary statistics (mean or mode) only when a subject has absolutely
+to produce complete data for model initialization. The process uses within-subject information first,
+through Last Observation Carried Forward (LOCF) and Next Observation Carried Backward (NOCB),
+and uses cross-sectional summary statistics (mean or mode) only when a subject has
 no observed data for a specific variable.
 }
 \details{
@@ -29,7 +29,7 @@ no observed data for a specific variable.
 
 The imputation proceeds in three specific stages:
 \enumerate{
-\item \strong{Subject-wise LOCF}: For each subject, missing values are filled using the immediately preceding observed value (forward fill). This handles gaps in the middle or end of a subject's timeline.
+\item \strong{Subject-wise LOCF}: For each subject, missing values are filled using the immediately preceding observed value (forward fill). This step fills gaps in the middle or end of a subject's timeline.
 \item \strong{Subject-wise NOCB}: For each subject, any remaining missing values (typically at the start of the timeline, before the first observation) are filled using the next available observed value (backward fill).
 \item \strong{Global Fallback}: If a subject has \emph{no} observed data for a specific variable (i.e., the entire column is \code{NA} for that \code{subject_id}), the function imputes these values using the global statistics calculated from the rest of the population:
 \itemize{
@@ -41,7 +41,7 @@ The imputation proceeds in three specific stages:
 \examples{
 # Create a toy dataset with missing values
 X <- data.frame(
-  cont = c(NA, 5, NA,   NA, NA, NA),  # Subj 1: Gap/Lead/Trail, Subj 2: All NA
+  cont = c(NA, 5, NA,   NA, NA, NA),  # Subj 1: Lead/Trail, Subj 2: All NA
   bin  = c(0, NA, 1,    1, 1, 0)      # Subj 1: Gap,            Subj 2: Complete
 )
 subject_id <- c(1, 1, 1, 2, 2, 2)

@@ -8,7 +8,7 @@
 #'
 #' @param fit The list returned by one of the prediction functions, or a list of such lists, one per chain.
 #' @param params Names of the blocks to diagnose. Default: every numeric matrix or vector of draws in \code{fit}
-#' except the posterior predictive draws \code{post_predictive_y_train} and \code{post_predictive_y_test}.
+#' except the posterior predictive draws \code{post_predictive_y_train} and \code{post_predictive_y_test} and the running times \code{timing}.
 #'
 #' @return A list with
 #' \describe{
@@ -38,12 +38,12 @@
 posterior_diagnostics <- function(fit, params = NULL) {
   if (!requireNamespace("posterior", quietly = TRUE))
     stop("posterior_diagnostics() needs the 'posterior' package: install.packages(\"posterior\")")
-  is_fit <- function(x) is.list(x) && !is.null(names(x)) && any(startsWith(names(x), "post_"))
+  is_fit <- function(x) is.list(x) && !is.null(names(x)) && any(startsWith(names(x), "post_") | is.na(names(x)))
   chains <- if (!is_fit(fit) && is.list(fit) && length(fit) && all(vapply(fit, is_fit, TRUE))) fit else list(fit)
   f1 <- chains[[1]]
   is_draws <- function(x) is.numeric(x) && (is.matrix(x) || is.null(dim(x))) && NROW(x) > 3
   if (is.null(params))
-    params <- setdiff(names(f1)[vapply(f1, is_draws, TRUE)], c("post_predictive_y_train", "post_predictive_y_test"))
+    params <- setdiff(names(f1)[vapply(f1, is_draws, TRUE)], c("post_predictive_y_train", "post_predictive_y_test", "timing"))
 
   detail <- list()
   for (p in params) {
