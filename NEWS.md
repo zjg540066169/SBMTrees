@@ -1,12 +1,20 @@
 # NEWS for SBMTrees
 
+## Version 1.6 (2026-12-04) - Feature and Bug Fix Release
+
+**Changes:**
+- **Model Fixed**: Fixed bugs in CDP.
+- **Sequential Imputation**: Supports time-invariant covariates through `time_invariant`.
+- **Parallel Computing**: Supports parallel computing through `ncores`.
+---
+
 ## Version 1.5 (2026-02-06) - Bug Fix Release
 
 **Changes:**
 - **Model Fixed**: Fixed `set_data` and `set_Y` functions in BART model.
 ---
 
-## Version 1.3 (2026-02-03) - Bug Fix Release
+## Version 1.4 (2026-02-03) - Bug Fix Release
 
 **Changes:**
 - **Model Fixed**: Modified some functions for prediction and inference.

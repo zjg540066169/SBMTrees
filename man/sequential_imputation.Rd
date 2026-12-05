@@ -32,20 +32,14 @@ sequential_imputation(
 
 \item{Y}{A vector of outcomes, possibly with missing values (numeric or logical).}
 
-\item{Z}{A matrix of complete random predictors. Default: \code{NULL}.}
+\item{Z}{A matrix of complete random predictors. Default: \code{NULL} (a random intercept).}
 
 \item{subject_id}{A vector of subject IDs corresponding to the rows of \code{X} and \code{Y}. Can be integer, factor, or character.}
 
 \item{type}{A vector indicating whether each covariate in \code{X} is \code{"binary"} (or 1) or \code{"continuous"} (or 0).}
 
-\item{time_invariant}{The covariates with one value per subject (e.g. baseline smoking status), given as a logical vector
-of length \code{ncol(X)}, as column positions (\code{c(1, 2, 4)}) or as column names (\code{c("X_1", "age")}).
-Observed values must agree within subject; a subject's observed value fills its other
-rows. A time-invariant covariate with missing values is imputed once per subject: its conditional model is fitted on one
-row per subject without random effects, the log-likelihood of all later variables is summed over the subject's observations,
-and the draw is shared by all of the subject's rows. When at least one time-invariant covariate has missing values, the
-time-invariant covariates are ordered before the time-varying ones (fully observed first).
-Default: \code{NULL} (all \code{FALSE}).}
+\item{time_invariant}{A vector indicating whether each covariate in \code{X} is time-invariant (\code{TRUE}) or not (\code{FALSE}), or the positions
+or names of the time-invariant columns of \code{X}. Default: \code{NULL} (all \code{FALSE}).}
 
 \item{binary_outcome}{A logical value indicating whether the outcome \code{Y} is binary. Default: \code{FALSE}.}
 
@@ -61,23 +55,21 @@ Default: \code{NULL} (all \code{FALSE}).}
 
 \item{skip}{An integer specifying the thinning interval for the imputed data sets. Default: \code{1}.}
 
-\item{ncores}{Number of threads. With \code{ncores > 1} the BART updates of the conditional models run in parallel, and so do the prediction batches and the density loops of the imputation step. The tree draws then use a private random stream for each conditional model, seeded from R's random number generator, and all other random draws are made on the main thread. The sampling algorithm does not change and a fit is reproducible for a given seed and \code{ncores}, but \code{ncores > 1} and \code{ncores = 1} give different chains for the same seed. Default: \code{1}.}
+\item{ncores}{An integer specifying the number of threads for parallel computation. Default: \code{1}.}
 
 \item{verbose}{A logical value indicating whether to display MCMC information (TRUE) or a progress bar (FALSE). Default: \code{TRUE}.}
 
 \item{seed}{A random seed for reproducibility. Default: \code{NULL}.}
 
-\item{k}{A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values. Default: \code{2.0}.}
+\item{k}{A numeric value for the BART prior parameter controlling the standard deviation of the terminal node values (the models of binary covariates use 2). Default: \code{2.0}.}
 
 \item{ntrees}{An integer specifying the number of trees in BART. Default: \code{200}.}
 
 \item{reordering}{A logical value indicating whether to apply a reordering strategy for sorting covariates based on missingness. Default: \code{TRUE}.}
 
-\item{ordering}{The order of the conditional models when \code{reordering = TRUE}. Fully observed covariates come first within the time-invariant and within the time-varying groups.
-\code{"binary_asc"} (default): binary covariates from fewer to more missing values, then continuous covariates from fewer to more.
-\code{"continuous_asc"}: continuous covariates then binary covariates, each from fewer to more missing values.
-\code{"binary_desc"}: binary covariates then continuous covariates, each from more to fewer missing values.
-\code{"continuous_desc"}: continuous covariates then binary covariates, each from more to fewer missing values.}
+\item{ordering}{A character string specifying the order of the conditional models when \code{reordering = TRUE}. Options are \code{"binary_asc"} (default),
+\code{"continuous_asc"}, \code{"binary_desc"} and \code{"continuous_desc"}: the named type comes first, and the covariates of each type are ordered by
+increasing (\code{asc}) or decreasing (\code{desc}) number of missing values.}
 
 \item{pi_DP}{A value between 0 and 1 for calculating the empirical prior in the DP prior. Default: \code{0.9}.}
 }
@@ -85,12 +77,9 @@ Default: \code{NULL} (all \code{FALSE}).}
 A list containing:
 \item{imputed_data}{A three-dimensional array of imputed data with dimensions \code{(npost / skip, N, p + 1)}, where \code{N} is the number of observations and \code{p} is the number of covariates. The last column represents the outcome \code{Y}.}
 \item{posterior_sigma}{A vector of posterior samples for the error standard deviation of the outcome model.}
-\item{posterior_beta}{(Only if \code{outcome_model = "BMLM"}) A matrix of posterior samples for the regression coefficients.}
-\item{posterior_cdp}{A matrix with one row per posterior sample and the state of the outcome model's Dirichlet process components:
-for the residual DP (models \code{"BMTrees"} and \code{"BMTrees_R"}) the concentration \code{M}, the scale \code{lambda} and the number of occupied clusters \code{K_residual};
-for the random-effects DP (models \code{"BMTrees"} and \code{"BMTrees_RE"}) \code{M_re}, \code{B_lambda} and \code{K_re};
-and always the upper triangle of the random-effects covariance matrix, \code{Sigma_1_1}, \code{Sigma_1_2}, ...}
-\item{timing}{A named vector of seconds: \code{update_sec} in the model updates, \code{impute_sec} in the imputation step, of which \code{predict_sec} in the prediction batches, \code{density_sec} in the density loops and \code{proposal_sec} in the proposals of the time-varying covariates, and \code{ncores}.}
+\item{posterior_beta}{(Only if \code{outcome_model = "BMLM"}) A matrix of posterior samples for the regression coefficients, with one row per posterior iteration.}
+\item{posterior_cdp}{A matrix of posterior samples for the DP parameters of the outcome model and the random-effects covariance matrix (columns \code{M}, \code{lambda}, \code{K_residual}, \code{M_re}, \code{B_lambda}, \code{K_re}, \code{Sigma_1_1}, ...).}
+\item{timing}{A named vector of running times in seconds.}
 }
 \description{
 Implements sequential imputation for missing covariates and outcomes in longitudinal data.

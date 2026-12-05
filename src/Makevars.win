@@ -1,8 +1,10 @@
+CXX_STD = CXX17
+
 ## Include headers for Rcpp, RcppArmadillo, RcppDist, and RcppProgress
 PKG_CPPFLAGS = -DRCPP_NO_BOUNDS_CHECK -I$(R_HOME)/include -I$(R_HOME)/include/Rcpp -I$(R_HOME)/include/RcppArmadillo -I$(R_HOME)/include/RcppDist -I$(R_HOME)/include/RcppProgress
 
-## Base flags for C++ compilation
-PKG_CXXFLAGS = -O3 -Wall  # Optional: Optimization and warnings
-
 ## Link libraries (add LAPACK, BLAS, Fortran libraries)
 PKG_LIBS = $(LAPACK_LIBS) $(BLAS_LIBS) $(FLIBS)
+
+## Link the BART support units (randomkit RNG streams, probit latent draws), as in src/Makevars
+OBJECTS = RcppExports.o sequential_imputation.o BART/randomkit.o BART/rtnorm.o

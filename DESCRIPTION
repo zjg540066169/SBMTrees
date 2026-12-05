@@ -2,8 +2,8 @@ Package: SBMTrees
 Type: Package
 Title: Longitudinal Sequential Imputation and Prediction with Bayesian Trees Mixed-Effects Models
         for Longitudinal Data
-Version: 1.5
-Date: 2026-02-06
+Version: 1.6
+Date: 2026-12-04
 Author: Jungang Zou [aut, cre], 
   Liangyuan Hu [aut],   
   Robert McCulloch [ctb],
@@ -17,7 +17,7 @@ Description: Implements a sequential imputation framework using Bayesian Trees M
 License: GPL-2
 Encoding: UTF-8
 Depends: R (>= 4.1.0)
-Imports: Rcpp, lme4, Matrix, arm, dplyr, mvtnorm, sn, mice, nnet, MASS
+Imports: Rcpp, lme4, Matrix, dplyr, mvtnorm, sn, mice, nnet, MASS
 LinkingTo: Rcpp, RcppArmadillo, RcppDist, RcppProgress
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.3.3

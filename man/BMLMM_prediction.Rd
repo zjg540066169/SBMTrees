@@ -72,10 +72,10 @@ A list containing posterior samples and predictions:
 \item{post_B}{Posterior samples of the coefficients in random effects.}
 \item{post_random_effect_train}{Posterior samples of random effects for training data.}
 \item{post_sigma}{Posterior samples of the error standard deviation.}
-\item{post_expectation_y_train}{Posterior expectations of training data outcomes, equal to fixed-effects + random effects.}
-\item{post_expectation_y_test}{Posterior expectations of testing data outcomes, equal to fixed-effects + random effects.}
-\item{post_predictive_y_train}{Posterior predictive distributions for training outcomes, equal to fixed-effects + random effects + predictive residual.}
-\item{post_predictive_y_test}{Posterior predictive distributions for testing outcomes, equal to fixed-effects + random effects + predictive residual.}
+\item{post_expectation_y_train}{Posterior expectations of training data outcomes, equal to fixed-effects + random effects (with \code{binary = TRUE}, the probability that the outcome is 1).}
+\item{post_expectation_y_test}{Posterior expectations of testing data outcomes, equal to fixed-effects + random effects (with \code{binary = TRUE}, the probability that the outcome is 1).}
+\item{post_predictive_y_train}{Posterior predictive distributions for training outcomes, equal to fixed-effects + random effects + predictive residual (with \code{binary = TRUE}, draws of 0 or 1).}
+\item{post_predictive_y_test}{Posterior predictive distributions for testing outcomes, equal to fixed-effects + random effects + predictive residual (with \code{binary = TRUE}, draws of 0 or 1).}
 \item{post_eta}{Posterior samples of location parameters in DP normal mixture on random errors.}
 \item{post_mu}{Posterior samples of location parameters in DP normal mixture on random effects.}
 }

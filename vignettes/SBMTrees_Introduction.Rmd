@@ -26,7 +26,8 @@ This vignette introduces the key functionalities of the package, including:
 # Load the packages
 ```{r setup}
 library(SBMTrees)
-library(mitml)
+has_mitml <- requireNamespace("mitml", quietly = TRUE)
+if (has_mitml) library(mitml)
 library(lme4)
 ```
 
@@ -45,7 +46,7 @@ data <- simulation_prediction_conti(
 
 ```
 
-We then run the prediction model `BMTrees`, with 1 burn-in iteration and 1 posterior sample. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively. The small numbers here are for demonstration only.
+We then run the prediction model `BMTrees`, with 10 burn-in iterations and 40 posterior samples. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively. The small numbers here are for demonstration only.
 ```{r prediction}
 # Fit the predictive model
 model <- BMTrees_prediction(
@@ -58,15 +59,15 @@ model <- BMTrees_prediction(
    subject_id_test = data$subject_id_test,
    model = "BMTrees",
    binary = FALSE,
-   nburn = 1L, npost = 1L, verbose = FALSE, seed = 1234
+   nburn = 10L, npost = 40L, verbose = FALSE, seed = 1234
  )
 
 # Posterior expectation for the testing dataset
-posterior_predictions <- model$post_predictive_y_test
+posterior_predictions <- model$post_expectation_y_test
 head(colMeans(posterior_predictions))
 ```
 
-To evaluate predictive performance, we compute the Mean Absolute Error (MAE) and the Mean Squared Error (MSE). We also calculate the 95% posterior predictive intervals to check coverage, and visualize the results using a scatterplot of true versus predicted values. 
+To evaluate predictive performance, we compute the Mean Absolute Error (MAE) and the Mean Squared Error (MSE). We also calculate the 95% credible intervals to check coverage, and visualize the results using a scatterplot of true versus predicted values. 
 
 ```{r prediction_evaluation}
 point_predictions = colMeans(posterior_predictions)
@@ -85,7 +86,7 @@ upper_bounds <- apply(posterior_predictions, 2, quantile, probs = 0.975)
 
 # Check if true values fall within the intervals
 coverage <- mean(data$Y_test >= lower_bounds & data$Y_test <= upper_bounds)
-cat("95% Posterior Predictive Interval Coverage:", coverage * 100, "%\n")
+cat("95% Credible Interval Coverage:", coverage * 100, "%\n")
 
 
 
@@ -107,7 +108,7 @@ data <- simulation_imputation(NNY = TRUE, NNX = TRUE,
 
 ```
 
-We then run the sequential imputation with `BMTrees`, with 2 posterior iterations and a thinning interval of 1, so that 2 multiply-imputed sets are generated. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively. The small numbers here are for demonstration only.
+We then run the sequential imputation with `BMTrees`, with 2 posterior iterations and a thinning interval of 1, so that 2 multiply-imputed sets are generated. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively, with `skip` set so that `npost / skip` is the number of imputed sets wanted. The small numbers here are for demonstration only.
 ```{r imputation}
 imputed_model <- sequential_imputation(X = data$data_M[,3:14], Y = data$data_M$Y, Z = data$Z,
    subject_id = data$data_M$subject_id, type = c(0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1),
@@ -120,7 +121,7 @@ dim(imputed_data) # Dimensions: posterior samples x observations x variables
 ```
 
 To evaluate imputation performance, we apply Rubin's rule to estimate a linear mixed-effects model on the multiply-imputed sets.
-```{r imputation_evaluation}
+```{r imputation_evaluation, eval = has_mitml}
 # create structure which can be used in mitml
 MI_data = list()
 for (i in 1:dim(imputed_data)[1]) {

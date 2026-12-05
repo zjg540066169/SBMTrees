@@ -291,9 +291,9 @@ simulation_prediction_binary = function(train_prop = 0.7, n_subject = 1000, n_ob
   residual = match.arg(residual)
   if(residual == "normal"){
     Y_train = rbinom(length(Y_train), 1, pnorm(Y_train, sd = 1))
-    y_pop =  pnorm(Y, sd = 5)
-    Y_test = pnorm(Y[!I], sd = 5)
-    Y_src = pnorm(Y[I], sd = 5)
+    y_pop =  pnorm(Y)
+    Y_test = pnorm(Y[!I])
+    Y_src = pnorm(Y[I])
   }else if(residual == "logistic"){
     Y_train = rbinom(length(Y_train), 1, stats::plogis(Y_train))
     y_pop =  stats::plogis(Y)

@@ -7,28 +7,26 @@
 posterior_diagnostics(fit, params = NULL)
 }
 \arguments{
-\item{fit}{The list returned by one of the prediction functions, or a list of such lists, one per chain.}
+\item{fit}{A list returned by one of these functions, or a list of such lists, one per chain.}
 
-\item{params}{Names of the blocks to diagnose. Default: every numeric matrix or vector of draws in \code{fit}
-except the posterior predictive draws \code{post_predictive_y_train} and \code{post_predictive_y_test} and the running times \code{timing}.}
+\item{params}{A character vector specifying the blocks of draws to diagnose. Default: \code{NULL} (all blocks except the
+posterior predictive draws and \code{timing}).}
 }
 \value{
 A list with
 \describe{
-\item{summary}{A data frame with one row per block: number of columns, number of constant columns,
-median, 95\\% quantile and maximum of \eqn{\hat{R}}, share of columns with \eqn{\hat{R} > 1.01}, and
-minimum and median of the bulk and tail effective sample sizes.}
-\item{detail}{A list with one data frame per block, with columns \code{name}, \code{rhat},
-\code{ess_bulk} and \code{ess_tail}; constant columns get \code{NA}.}
-\item{n_chains, n_draws}{Number of chains and of draws per chain.}
+\item{summary}{A data frame with one row per block: the median, 95\% quantile and maximum of \eqn{\hat{R}}, the share of
+\eqn{\hat{R} > 1.01}, and the minimum and median of the bulk and tail effective sample sizes.}
+\item{detail}{A list of data frames, one per block, with \eqn{\hat{R}} and the bulk and tail effective sample sizes of
+every column.}
+\item{n_chains, n_draws}{The number of chains and of draws per chain.}
 }
 }
 \description{
-Computes the rank-normalised split-\eqn{\hat{R}}, the bulk effective sample size and the tail
-effective sample size (Vehtari et al., 2021, through the \pkg{posterior} package) of every column of every
-block of posterior draws returned by \code{\link{BMTrees_prediction}}, \code{\link{BMLMM_prediction}} or
-\code{\link{BMTrees_CS_prediction}}. With a single fit, the chain is split into two halves; with a list of
-fits of the same model to the same data (independent chains), the chains are combined.
+Computes the split-\eqn{\hat{R}} and the bulk and tail effective sample sizes (Vehtari et al., 2021) of the
+posterior draws returned by \code{\link{BMTrees_prediction}}, \code{\link{BMLMM_prediction}},
+\code{\link{BMTrees_CS_prediction}} or \code{\link{sequential_imputation}}. With one fit, the chain is split into two
+halves; with a list of fits, each fit is one chain.
 }
 \examples{
 \donttest{
