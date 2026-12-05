@@ -35,7 +35,7 @@
   \code{\link[=BMTrees_prediction]{BMTrees_prediction}}, \code{\link[=sequential_imputation]{sequential_imputation}}
 }
 \note{
-  This package and all associated documentation are licensed under the GNU General Public License version 2 (GPL-2). The full text of the license is available at \url{https://www.gnu.org/licenses/old-licenses/gpl-2.0.html}.
+  This package and all associated documentation are licensed under the GNU General Public License version 2 (GPL-2). The full text of the license is available at \url{https://cran.r-project.org/web/licenses/GPL-2}.
 }
 \references{
   BART3 package: https://github.com/rsparapa/bnptools/tree/master, originally developed by Rodney Sparapani.

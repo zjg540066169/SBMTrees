@@ -1,7 +1,7 @@
 # SBMTrees 
   <!-- badges: start -->
   [![R-CMD-check](https://github.com/zjg540066169/SBMtrees/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/zjg540066169/SBMtrees/actions/workflows/R-CMD-check.yaml)
-  [![License: GPL-2](https://img.shields.io/badge/License-GPL%20v2-blue.svg)](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html)
+  [![License: GPL-2](https://img.shields.io/badge/License-GPL%20v2-blue.svg)](https://cran.r-project.org/web/licenses/GPL-2)
   [![CRAN status](https://www.r-pkg.org/badges/version/SBMTrees)](https://CRAN.R-project.org/package=SBMTrees)
   ![R](https://img.shields.io/badge/language-R-blue)
   ![C++](https://img.shields.io/badge/language-C%2B%2B-green)
@@ -130,7 +130,7 @@ The returned `imputed_data` is a three-dimensional array, whose dimension is (np
 
 This package includes code derived from the [BART3](https://github.com/rsparapa/bnptools/tree/master) package, originally developed by Rodney Sparapani. 
 
-The original source code, licensed under the [GNU General Public License version 2 (GPL-2)](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html), has been modified as follows:
+The original source code, licensed under the [GNU General Public License version 2 (GPL-2)](https://cran.r-project.org/web/licenses/GPL-2), has been modified as follows:
 - We include part of the C++ code from BART3, primarily code related to the functions `wbart` and `cpwbart`. We also modify some files so that our package compiles successfully.
 - Modifications were made by Jungang Zou, 2024.
 
