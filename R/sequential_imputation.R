@@ -149,9 +149,11 @@ apply_locf_nocb <- function(X, subject_id, is_binary) {
 #' before starting the MCMC sequential imputation process.
 #'
 #' @examples
-#' data <- simulation_imputation(NNY = TRUE, NNX = TRUE, n_subject = 10, seed = 123)
-#' BMTrees <- sequential_imputation(X = data$data_M[,3:5], Y = data$data_M$Y, Z = data$Z,
-#'   subject_id = data$data_M$subject_id, type = c(0, 0, 0),
+#' data <- simulation_imputation(NNY = TRUE, NNX = TRUE, n_subject = 10, seed = 123,
+#'   time_invariant = TRUE)
+#' BMTrees <- sequential_imputation(X = data$data_M[,c(3,4,5,15,16)], Y = data$data_M$Y,
+#'   Z = data$Z, subject_id = data$data_M$subject_id, type = c(0, 0, 0, 0, 1),
+#'   time_invariant = c(FALSE, FALSE, FALSE, TRUE, TRUE),
 #'   outcome_model = "BMLM", binary_outcome = FALSE, model = "BMTrees", nburn = 0,
 #'   npost = 1, skip = 1, verbose = FALSE, seed = 123)
 #'
