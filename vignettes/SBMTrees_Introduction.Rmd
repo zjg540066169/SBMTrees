@@ -23,12 +23,9 @@ This vignette introduces the key functionalities of the package, including:
 * Prediction: Using `BMTrees_prediction` to predict longitudinal outcomes.
 * Imputation: Using `sequential_imputation` for imputing missing values.
 
-# Load the packages
+# Load the package
 ```{r setup}
 library(SBMTrees)
-has_mitml <- requireNamespace("mitml", quietly = TRUE)
-if (has_mitml) library(mitml)
-library(lme4)
 ```
 
 # Prediction
@@ -36,8 +33,8 @@ The `BMTrees_prediction` function is used to predict longitudinal outcomes based
 ```{r prediction_sim}
 # Simulate data
 data <- simulation_prediction_conti(
-   train_prop = 0.5,
-   n_subject = 20,
+   train_prop = 0.7,
+   n_subject = 200,
    n_obs_per_sub = 5,
    nonlinear = TRUE,
    residual = "normal",
@@ -63,37 +60,40 @@ model <- BMTrees_prediction(
  )
 
 # Posterior expectation for the testing dataset
-posterior_predictions <- model$post_expectation_y_test
-head(colMeans(posterior_predictions))
+posterior_expectation <- model$post_expectation_y_test
+head(colMeans(posterior_expectation))
 ```
 
-To evaluate predictive performance, we compute the Mean Absolute Error (MAE) and the Mean Squared Error (MSE). We also calculate the 95% credible intervals to check coverage, and visualize the results using a scatterplot of true versus predicted values. 
+To evaluate predictive performance, we compare the posterior expectation with the true expected outcome `data$Y_test` and compute the Mean Absolute Bias (MAB) and the Median Squared Error. We also calculate the 95% credible intervals to check the coverage (CP) and the average width (AW), and visualize the results using a scatterplot of the true versus the predicted expected outcomes. 
 
-```{r prediction_evaluation}
-point_predictions = colMeans(posterior_predictions)
+```{r prediction_evaluation, fig.width = 5, fig.height = 5}
+posterior_mean = colMeans(posterior_expectation)
 
-# Compute MAE
-mae <- mean(abs(point_predictions - data$Y_test))
-cat("Mean Absolute Error (MAE):", mae, "\n")
+# Compute MAB
+mab <- mean(abs(posterior_mean - data$Y_test))
+cat("Mean Absolute Bias (MAB):", mab, "\n")
 
-# Compute MSE
-mse <- mean((point_predictions - data$Y_test)^2)
-cat("Mean Squared Error (MSE):", mse, "\n")
+# Compute the median squared error
+mdse <- median((posterior_mean - data$Y_test)^2)
+cat("Median Squared Error:", mdse, "\n")
 
 # Compute 95% credible intervals
-lower_bounds <- apply(posterior_predictions, 2, quantile, probs = 0.025)
-upper_bounds <- apply(posterior_predictions, 2, quantile, probs = 0.975)
+lower_bounds <- apply(posterior_expectation, 2, quantile, probs = 0.025)
+upper_bounds <- apply(posterior_expectation, 2, quantile, probs = 0.975)
 
-# Check if true values fall within the intervals
+# Check if the true expected outcomes fall within the intervals
 coverage <- mean(data$Y_test >= lower_bounds & data$Y_test <= upper_bounds)
-cat("95% Credible Interval Coverage:", coverage * 100, "%\n")
+cat("95% Credible Interval Coverage (CP):", coverage * 100, "%\n")
+
+# Compute the average width of the intervals
+aw <- mean(upper_bounds - lower_bounds)
+cat("Average Width (AW):", aw, "\n")
 
 
-
-plot(data$Y_test, point_predictions, 
-     xlab = "True Values", 
-     ylab = "Predicted Values", 
-     main = "True vs Predicted Values")
+plot(data$Y_test, posterior_mean, 
+     xlab = "True Expected Outcome", 
+     ylab = "Predicted Expected Outcome", 
+     main = "True vs Predicted Expected Outcome")
 abline(0, 1, col = "red") # Add a 45-degree reference line
 
 ```
@@ -108,39 +108,31 @@ data <- simulation_imputation(NNY = TRUE, NNX = TRUE,
 
 ```
 
-We then run the sequential imputation with `BMTrees`, with 2 posterior iterations and a thinning interval of 1, so that 2 multiply-imputed sets are generated. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively, with `skip` set so that `npost / skip` is the number of imputed sets wanted. The small numbers here are for demonstration only.
+We then run the sequential imputation with `BMTrees`, with 10 burn-in iterations, 40 posterior iterations and a thinning interval of 20, so that 2 multiply-imputed sets are generated. The number of burn-in and posterior iterations should be increased to 4000 and 4000, respectively, with `skip` set so that `npost / skip` is the number of imputed sets wanted. The small numbers here are for demonstration only.
 ```{r imputation}
 imputed_model <- sequential_imputation(X = data$data_M[,3:16], Y = data$data_M$Y, Z = data$Z,
    subject_id = data$data_M$subject_id, type = c(0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1),
    time_invariant = c(rep(FALSE, 12), TRUE, TRUE),
-   outcome_model = "BMLM", binary_outcome = FALSE, model = "BMTrees", nburn = 0,
-   npost = 2, skip = 1, ncores = 2, verbose = FALSE, seed = 123)
+   outcome_model = "BMLM", binary_outcome = FALSE, model = "BMTrees", nburn = 10,
+   npost = 40, skip = 20, ncores = 2, verbose = FALSE, seed = 123)
 
 # Extract imputed data
 imputed_data <- imputed_model$imputed_data
-dim(imputed_data) # Dimensions: posterior samples x observations x variables
+dim(imputed_data) # Dimensions: imputed sets x observations x variables
 ```
 
-To evaluate imputation performance, we apply Rubin's rule to estimate a linear mixed-effects model on the multiply-imputed sets.
-```{r imputation_evaluation, eval = has_mitml}
-# create structure which can be used in mitml
-MI_data = list()
-for (i in 1:dim(imputed_data)[1]) {
-  MI_data[[i]] = cbind(as.data.frame(imputed_data[i,,]), data$Z, data$data_M$subject_id)
-  colnames(MI_data[[i]]) = c(colnames(data$data_M[,3:16]), "Y", "Z1", "Z2", "subject_id")
-}
-MI_data <- as.mitml.list(MI_data)  # Convert to mitml list for pooling
-# Fit the model on each imputed dataset
-lmm_results <- with(MI_data, lmer(Y ~ X_1 + X_2 + X_3 + X_4 + X_5 + X_6
-                                  + X_7 + X_8 + X_9 + X_10 + X_11 + X_12 + X_13 + X_14
-                                  + (0 + Z1 + Z2 | subject_id)))
+With `outcome_model = "BMLM"`, the outcome model is a Bayesian linear mixed model, and the posterior draws of its regression coefficients are returned in `posterior_beta`. We compute the posterior mean and the 95% credible interval of each coefficient from these draws.
+```{r imputation_evaluation}
+# Posterior draws of the regression coefficients of the outcome model
+# (columns: the intercept, then the columns of X in their original order)
+posterior_beta <- imputed_model$posterior_beta
+colnames(posterior_beta) <- c("(Intercept)", colnames(data$data_M[,3:16]))
+dim(posterior_beta) # Dimensions: posterior iterations x coefficients
 
-# Pool fixed effects using Rubin's Rules
-pooled_results <- testEstimates(lmm_results)
-
-# Print pooled results
-print(pooled_results)
-
+# Posterior mean and 95% credible interval of each coefficient
+beta_summary <- cbind(Estimate = colMeans(posterior_beta),
+                      t(apply(posterior_beta, 2, quantile, probs = c(0.025, 0.975))))
+round(beta_summary, 3)
 ```
 
 # Summary
