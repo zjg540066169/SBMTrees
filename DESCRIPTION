@@ -2,8 +2,8 @@ Package: SBMTrees
 Type: Package
 Title: Longitudinal Sequential Imputation and Prediction with Bayesian Trees Mixed-Effects Models
         for Longitudinal Data
-Version: 1.6
-Date: 2026-12-04
+Version: 1.6.1
+Date: 2026-12-06
 Author: Jungang Zou [aut, cre], 
   Liangyuan Hu [aut],   
   Robert McCulloch [ctb],
